@@ -4,12 +4,7 @@ A modern, feature-rich Web UI for [Garage S3](https://garagehq.deuxfleurs.fr/), 
 
 > **Compatibility Note:**
 >
-> - **Fully Supported & Tested:** **[Garage v2.1.0](https://git.deuxfleurs.fr/Deuxfleurs/garage/releases/tag/v2.1.0)** and **[Garage v2.2.0](https://git.deuxfleurs.fr/Deuxfleurs/garage/releases/tag/v2.2.0)** (no wire-level Admin API changes between v2.1.0 and v2.2.0).
-> - **Backward-Compatible (v2.x):** Garage **v2.3.0**, **v2.4.0 / v2.4.1**, **v2.5.0**, and **v2.6.0** remain backward-compatible with existing Admin API v2 calls. New API capabilities introduced in these versions are tracked incrementally:
->   - Garage v2.3.0 additions (Admin CORS/Lifecycle, Website routing rules, structured cluster/node stats): [#2](https://github.com/LeeXN/garage-webui/issues/2)
->   - Garage v2.4.0 / v2.4.1 additions (layout computation stats, expanded node info): [#3](https://github.com/LeeXN/garage-webui/issues/3)
->   - Garage v2.5.0 / v2.6.0 additions (`ListBucketsInfo`, `ListKeysInfo`, pagination, resync queue length; note v2.6.0 has no Admin API changes vs v2.5.0): [#4](https://github.com/LeeXN/garage-webui/issues/4)
-> - **Garage v3.0.0 (Beta):** Introduces breaking Admin API schema changes (e.g. unified `websiteAccess` object, removed `freeform` stats, `garage_` metrics prefix) and new features (anonymous access, tagging), tracked in [#5](https://github.com/LeeXN/garage-webui/issues/5).
+> Currently, we support **[Garage v2.1.0](https://git.deuxfleurs.fr/Deuxfleurs/garage/releases/tag/v2.1.0)**.
 >
 > The `main` branch will always track the latest stable version of Garage. Historical versions will be preserved via git tags, like `v2.1.0-20251211`.
 
@@ -42,6 +37,8 @@ docker run -itd \
 ```
 
 ### Local Development
+
+> **Prerequisite:** Node.js **24+** is required (uses built-in `node:sqlite` with FTS5).
 
 1. Install dependencies:
    ```bash
@@ -128,6 +125,7 @@ services:
     command: ["node", "scripts/index-worker.mjs"]
     environment:
       GARAGE_API_BASE_URL: http://garage:3903
+      GARAGE_ADMIN_TOKEN: ${GARAGE_ADMIN_TOKEN}
       S3_API_ENDPOINT: http://garage:3900
       SEARCH_INDEX_ENABLED: "true"
       SEARCH_INDEX_DIR: /data/search-index

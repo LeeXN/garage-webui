@@ -17,23 +17,21 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ path
         return new NextResponse("Invalid endpoint encoding", { status: 400 });
     }
 
-    // Security fix: enforce server-configured S3 endpoint allowlist to prevent SSRF
+    // Security fix: strictly enforce server-configured S3 endpoint allowlist (no implicit host rewrites)
     if (!isAllowedS3Endpoint(endpoint)) {
         return new NextResponse("Forbidden S3 endpoint", { status: 403 });
     }
 
-    // Reconstruct the path while preserving raw URL encoding from the incoming request path
     const rawPrefix = `/s3-proxy/${encodedEndpoint}/`;
     const rawPathname = req.nextUrl.pathname;
     const s3Path = rawPathname.startsWith(rawPrefix)
         ? rawPathname.slice(rawPrefix.length)
         : path.slice(1).map((seg) => encodeURIComponent(seg)).join('/');
-    const searchParams = req.nextUrl.search; // Includes ?
+    const searchParams = req.nextUrl.search;
 
     const cleanEndpoint = endpoint.replace(/\/+$/, '');
     const targetUrl = `${cleanEndpoint}/${s3Path}${searchParams}`;
 
-    // Filter headers
     const headers = new Headers();
     req.headers.forEach((value, key) => {
         const lower = key.toLowerCase();
@@ -42,30 +40,19 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ path
         }
     });
 
-    const fetchWithRetry = async (url: string) => {
-        try {
-            return await fetch(url, {
-                method: req.method,
-                headers: headers,
-                signal: req.signal,
-            });
-        } catch (e: unknown) {
-            const err = e as { cause?: { code?: string }; message?: string };
-            if ((err?.cause?.code === 'ECONNREFUSED' || err?.message?.includes('ECONNREFUSED')) &&
-                (url.includes('localhost') || url.includes('127.0.0.1'))) {
-                const newUrl = url.replace(/localhost|127\.0\.0\.1/, 'host.docker.internal');
-                return await fetch(newUrl, {
-                    method: req.method,
-                    headers: headers,
-                    signal: req.signal,
-                });
-            }
-            throw e;
-        }
-    };
-
     try {
-        const response = await fetchWithRetry(targetUrl);
+        // Disable automatic redirects to prevent SSRF via 3xx redirects to internal hosts
+        const response = await fetch(targetUrl, {
+            method: req.method,
+            headers: headers,
+            redirect: 'manual',
+            signal: req.signal,
+        });
+
+        // Do not proxy upstream redirects to untrusted targets
+        if (response.status >= 300 && response.status < 400) {
+            return new NextResponse("Upstream redirect blocked", { status: 502 });
+        }
 
         const newHeaders = new Headers(response.headers);
         newHeaders.set('Cache-Control', 'private, no-store');

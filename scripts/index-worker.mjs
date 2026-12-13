@@ -2,58 +2,54 @@
 /**
  * Standalone background Search Index Worker for Garage WebUI.
  *
- * Reads bucket index targets from SEARCH_INDEX_CONFIG_FILE (JSON):
- * {
- *   "clusterId": "optional-cluster-id",
- *   "buckets": [
- *     {
- *       "bucketId": "<64-char physical bucket ID>",
- *       "bucketName": "<global or local alias used with S3 API>",
- *       "accessKeyId": "<read-only access key ID>",
- *       "secretAccessKey": "<read-only secret key>",
- *       "region": "garage",
- *       "endpoint": "http://garage:3900",
- *       "refreshIntervalSeconds": 3600,
- *       "enabled": true
- *     }
- *   ]
- * }
+ * Security requirements:
+ * - Requires GARAGE_ADMIN_TOKEN & GARAGE_API_BASE_URL so the worker can verify
+ *   physical bucket identity (bucketName -> bucketId) via Garage Admin API
+ *   BOTH before starting a scan AND before publishing a new generation.
+ * - Uses the exact same trusted Cluster ID resolver and S3 Endpoint allowlist
+ *   as the WebUI server.
  *
  * Usage:
  *   node scripts/index-worker.mjs          # Run continuously
  *   node scripts/index-worker.mjs --once   # Run one build/refresh pass and exit
  */
 
-import crypto from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { S3Client } from "@aws-sdk/client-s3";
 import {
   buildBucketIndexGeneration,
   cleanupOldGenerations,
   getSearchIndexRootDir,
+  isAllowedS3EndpointCore,
   isSearchIndexEnabled,
   loadIndexConfigFile,
   readBucketManifest,
   readDirtyMarker,
+  resolvePhysicalBucketIdCore,
+  resolveTrustedClusterIdCore,
 } from "../src/lib/search-index-core.mjs";
 
 const runOnce = process.argv.includes("--once");
+const BASE_BACKOFF_MS = Math.max(5_000, Number(process.env.SEARCH_INDEX_BACKOFF_BASE_SECONDS || 30) * 1000);
+const MAX_BACKOFF_MS = Math.max(BASE_BACKOFF_MS, Number(process.env.SEARCH_INDEX_BACKOFF_MAX_SECONDS || 1800) * 1000);
 
-function resolveClusterId(config) {
-  const explicit = config?.clusterId || process.env.SEARCH_INDEX_CLUSTER_ID;
-  if (explicit && String(explicit).trim()) {
-    return String(explicit).trim().replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 64);
-  }
-  const adminBase = (process.env.GARAGE_API_BASE_URL || "http://localhost:3903").trim();
-  try {
-    const origin = new URL(adminBase).origin.toLowerCase();
-    return "cluster-" + crypto.createHash("sha256").update(origin).digest("hex").slice(0, 12);
-  } catch {
-    return "default";
-  }
-}
+/** @type {Map<string, { failures: number, nextRetryAt: number }>} */
+const failureBackoff = new Map();
 
 function shouldRebuildBucket(scope, bucketCfg, defaultIntervalSec, rootDir) {
   const dirty = readDirtyMarker(scope, rootDir);
+  const backoff = failureBackoff.get(scope.bucketId);
+
+  // Forced admin refresh bypasses failure backoff
+  if (dirty?.force) {
+    return { rebuild: true, reason: `forced dirty (${dirty.reason || "admin"})` };
+  }
+
+  if (backoff && Date.now() < backoff.nextRetryAt) {
+    const remainingSec = Math.ceil((backoff.nextRetryAt - Date.now()) / 1000);
+    return { rebuild: false, reason: `backoff (${remainingSec}s remaining)` };
+  }
+
   if (dirty) {
     return { rebuild: true, reason: `dirty (${dirty.reason || "requested"})` };
   }
@@ -73,7 +69,13 @@ function shouldRebuildBucket(scope, bucketCfg, defaultIntervalSec, rootDir) {
 }
 
 function createWorkerS3Client(bucketCfg) {
-  const endpoint = bucketCfg.endpoint || process.env.S3_API_ENDPOINT || "http://localhost:3900";
+  const requestedEndpoint = bucketCfg.endpoint?.trim();
+  const endpoint = (requestedEndpoint || process.env.S3_API_ENDPOINT || "http://localhost:3900").replace(/\/+$/, "");
+
+  if (!isAllowedS3EndpointCore(endpoint)) {
+    throw new Error(`Untrusted S3 endpoint in worker config is not in server allowlist: ${endpoint}`);
+  }
+
   const region = bucketCfg.region || process.env.S3_API_REGION || "garage";
   return new S3Client({
     region,
@@ -88,9 +90,52 @@ function createWorkerS3Client(bucketCfg) {
   });
 }
 
+/**
+ * Verifies via Garage Admin API that (accessKeyId, bucketName) resolves to the exact
+ * configured physical bucketId and retains read permission.
+ */
+async function verifyWorkerBucketIdentity({ adminBaseUrl, adminToken, bucketCfg, stage, signal }) {
+  const resolved = await resolvePhysicalBucketIdCore({
+    adminBaseUrl,
+    adminToken,
+    accessKeyId: bucketCfg.accessKeyId,
+    bucketNameOrAlias: bucketCfg.bucketName,
+    signal,
+    timeoutMs: 10_000,
+  });
+
+  if (!resolved) {
+    throw new Error(
+      `[${stage}] Unable to verify physical bucket ID for key=${bucketCfg.accessKeyId} bucket=${bucketCfg.bucketName} via Garage Admin API`
+    );
+  }
+  if (resolved.bucketId !== bucketCfg.bucketId) {
+    throw new Error(
+      `[${stage}] Physical bucket ID mismatch for "${bucketCfg.bucketName}": expected ${bucketCfg.bucketId}, resolved ${resolved.bucketId}. Refusing to index to prevent cross-bucket leakage.`
+    );
+  }
+  if (!resolved.permissions.read) {
+    throw new Error(
+      `[${stage}] Worker key ${bucketCfg.accessKeyId} does not have read permission on bucket ${bucketCfg.bucketId}`
+    );
+  }
+}
+
 async function runPass(abortController) {
   if (!isSearchIndexEnabled()) {
     console.log("[index-worker] SEARCH_INDEX_ENABLED is not true; idle.");
+    return;
+  }
+
+  const adminToken = process.env.GARAGE_ADMIN_TOKEN;
+  const adminBaseUrl = (process.env.GARAGE_API_BASE_URL || "http://localhost:3903").replace(/\/+$/, "");
+  if (!adminToken) {
+    const msg =
+      "[index-worker] GARAGE_ADMIN_TOKEN is required to verify physical bucket IDs before indexing; refusing to build.";
+    if (runOnce) {
+      throw new Error(msg);
+    }
+    console.error(msg);
     return;
   }
 
@@ -107,7 +152,8 @@ async function runPass(abortController) {
   }
 
   const rootDir = getSearchIndexRootDir();
-  const clusterId = resolveClusterId(cfg);
+  // Always use the exact same clusterId resolution logic as WebUI
+  const clusterId = resolveTrustedClusterIdCore();
   const defaultIntervalSec = Math.max(
     60,
     Number(process.env.SEARCH_INDEX_REFRESH_INTERVAL || 3600)
@@ -130,12 +176,14 @@ async function runPass(abortController) {
   );
 
   let idx = 0;
+  let hadFailure = false;
+
   async function workerLoop() {
     while (idx < enabledBuckets.length && !abortController.signal.aborted) {
       const bucketCfg = enabledBuckets[idx++];
       const scope = { clusterId, bucketId: bucketCfg.bucketId };
 
-      // Clean up expired old generations even if no rebuild is due
+      // Clean up retired generations whose retiredAt + retentionMs has elapsed
       cleanupOldGenerations(scope, { rootDir, retentionMs: cursorTtlMs + 60_000 });
 
       const decision = runOnce
@@ -156,19 +204,35 @@ async function runPass(abortController) {
           listRequestsPerSecond: listRps,
           retentionMs: cursorTtlMs + 60_000,
           signal: abortController.signal,
+          verifyBucketIdentity: async (stage) =>
+            verifyWorkerBucketIdentity({
+              adminBaseUrl,
+              adminToken,
+              bucketCfg,
+              stage,
+              signal: abortController.signal,
+            }),
         });
         if (res.skipped) {
           console.log(`[index-worker] Skipped ${bucketCfg.bucketName}: ${res.reason}`);
         } else {
+          failureBackoff.delete(scope.bucketId);
           const secs = ((Date.now() - started) / 1000).toFixed(2);
           console.log(
             `[index-worker] Published ${res.manifest.activeGeneration} for ${bucketCfg.bucketName}: ${res.manifest.indexedObjects} objects in ${secs}s`
           );
         }
       } catch (err) {
-        // Never log credentials
+        hadFailure = true;
+        const prev = failureBackoff.get(scope.bucketId) || { failures: 0, nextRetryAt: 0 };
+        const failures = prev.failures + 1;
+        const backoffMs = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * Math.pow(2, failures - 1));
+        failureBackoff.set(scope.bucketId, {
+          failures,
+          nextRetryAt: Date.now() + backoffMs,
+        });
         console.error(
-          `[index-worker] Failed to index bucket ${bucketCfg.bucketName}:`,
+          `[index-worker] Failed to index bucket ${bucketCfg.bucketName} (attempt ${failures}, next retry in ${Math.round(backoffMs / 1000)}s):`,
           err?.message || String(err)
         );
       }
@@ -177,6 +241,10 @@ async function runPass(abortController) {
 
   const runners = Array.from({ length: Math.min(maxConcurrent, enabledBuckets.length) }, () => workerLoop());
   await Promise.all(runners);
+
+  if (runOnce && hadFailure) {
+    process.exitCode = 1;
+  }
 }
 
 async function main() {
@@ -202,17 +270,12 @@ async function main() {
   while (!abortController.signal.aborted) {
     await runPass(abortController);
     if (abortController.signal.aborted) break;
-    await new Promise((resolve) => {
-      const timer = setTimeout(resolve, pollIntervalMs);
-      abortController.signal.addEventListener(
-        "abort",
-        () => {
-          clearTimeout(timer);
-          resolve();
-        },
-        { once: true }
-      );
-    });
+    try {
+      await delay(pollIntervalMs, undefined, { signal: abortController.signal });
+    } catch {
+      // Aborted during sleep
+      break;
+    }
   }
 }
 

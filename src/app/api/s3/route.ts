@@ -15,16 +15,19 @@ import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import {
     acquireScanSlot,
     computeCursorScopeHash,
+    getAuthTimeoutMs,
     getCursorTtlMs,
     getTrustedClusterId,
     resolveIndexScope,
     resolvePhysicalBucketId,
     resolveTrustedS3Endpoint,
     SearchAuthError,
+    signDownloadRef,
     signSearchCursor,
     verifyAdminToken,
+    verifyDownloadRef,
     verifyS3ReadAccess,
-    verifySearchCursor,
+    verifySearchCursorAuto,
     type IndexCursorPayload,
     type ScanCursorPayload,
 } from "@/lib/search-auth";
@@ -34,7 +37,7 @@ import {
     isIndexQueryable,
     isSearchIndexEnabled,
     markIndexDirtyForScope,
-    searchIndexedObjects,
+    searchIndexedObjectsAsync,
 } from "@/lib/search-index";
 import { createDownloadTicket } from "@/lib/download-ticket";
 
@@ -57,7 +60,6 @@ export async function POST(req: NextRequest) {
         const { action, config, params = {} } = body;
 
         if (!config || !config.accessKeyId || !config.secretAccessKey) {
-            // Never log credentials or full config object
             console.error("Missing S3 configuration for action:", typeof action === "string" ? action : "unknown");
             return NextResponse.json({ error: "Missing S3 configuration" }, { status: 400, headers: PRIVATE_NO_STORE });
         }
@@ -80,11 +82,11 @@ export async function POST(req: NextRequest) {
                 secretAccessKey: config.secretAccessKey,
             },
             forcePathStyle: true,
+            maxAttempts: 2,
             requestChecksumCalculation: "WHEN_REQUIRED",
             responseChecksumValidation: "WHEN_REQUIRED",
         });
 
-        // Client for generating presigned URLs that the browser will use
         const signingClient = new S3Client({
             region: s3Region,
             endpoint: publicEndpoint,
@@ -106,11 +108,12 @@ export async function POST(req: NextRequest) {
                     result = { createBucket: false };
                 } else {
                     try {
-                        // Prove the caller holds a valid secret for this key first
                         await client.send(new ListBucketsCommand({}));
                         const garageEndpoint = (process.env.GARAGE_API_BASE_URL || "http://localhost:3903").replace(/\/+$/, "");
                         const keyRes = await fetch(`${garageEndpoint}/v2/GetKeyInfo?id=${encodeURIComponent(config.accessKeyId)}`, {
-                            headers: { "Authorization": `Bearer ${adminTokenForKey}` }
+                            headers: { "Authorization": `Bearer ${adminTokenForKey}` },
+                            redirect: "manual",
+                            signal: AbortSignal.timeout(getAuthTimeoutMs()),
                         });
 
                         if (keyRes.ok) {
@@ -144,7 +147,9 @@ export async function POST(req: NextRequest) {
                     try {
                         const garageEndpoint = (process.env.GARAGE_API_BASE_URL || "http://localhost:3903").replace(/\/+$/, "");
                         const adminListRes = await fetch(`${garageEndpoint}/v2/ListBuckets`, {
-                            headers: { "Authorization": `Bearer ${adminTokenForList}` }
+                            headers: { "Authorization": `Bearer ${adminTokenForList}` },
+                            redirect: "manual",
+                            signal: AbortSignal.timeout(getAuthTimeoutMs()),
                         });
 
                         if (adminListRes.ok) {
@@ -163,7 +168,9 @@ export async function POST(req: NextRequest) {
                                     if (id) {
                                         try {
                                             const infoRes = await fetch(`${garageEndpoint}/v2/GetBucketInfo?id=${encodeURIComponent(id)}`, {
-                                                headers: { "Authorization": `Bearer ${adminTokenForList}` }
+                                                headers: { "Authorization": `Bearer ${adminTokenForList}` },
+                                                redirect: "manual",
+                                                signal: AbortSignal.timeout(getAuthTimeoutMs()),
                                             });
                                             if (infoRes.ok) {
                                                 const info = await infoRes.json();
@@ -207,12 +214,16 @@ export async function POST(req: NextRequest) {
                     : `globalAlias=${encodeURIComponent(params.bucket)}`;
 
                 const infoRes = await fetch(`${garageEndpoint}/v2/GetBucketInfo?${lookupQuery}`, {
-                    headers: { "Authorization": `Bearer ${adminToken}` }
+                    headers: { "Authorization": `Bearer ${adminToken}` },
+                    redirect: "manual",
+                    signal: AbortSignal.timeout(getAuthTimeoutMs()),
                 });
 
                 if (!infoRes.ok) {
                     const infoResId = await fetch(`${garageEndpoint}/v2/GetBucketInfo?id=${encodeURIComponent(params.bucket)}`, {
-                        headers: { "Authorization": `Bearer ${adminToken}` }
+                        headers: { "Authorization": `Bearer ${adminToken}` },
+                        redirect: "manual",
+                        signal: AbortSignal.timeout(getAuthTimeoutMs()),
                     });
                     if (!infoResId.ok) {
                         throw new Error("Failed to fetch bucket info from Garage Admin API");
@@ -231,16 +242,16 @@ export async function POST(req: NextRequest) {
                     owner: false
                 };
 
-                // 1. Always verify S3 credentials live with Garage S3 before trusting Admin API lookup!
                 let credentialsVerified = false;
                 try {
-                    await client.send(new ListObjectsV2Command({ Bucket: params.bucket, MaxKeys: 1 }));
+                    await client.send(
+                        new ListObjectsV2Command({ Bucket: params.bucket, MaxKeys: 1 }),
+                        { abortSignal: AbortSignal.timeout(getAuthTimeoutMs()) }
+                    );
                     perms.read = true;
                     credentialsVerified = true;
                 } catch (e: unknown) {
-                    const err = e as { name?: string; $metadata?: { httpStatusCode?: number } };
-                    // AccessDenied (not InvalidAccessKeyId / SignatureDoesNotMatch) means Garage verified
-                    // the signature, e.g., a Write-Only key on this bucket.
+                    const err = e as { name?: string };
                     if (err?.name === "AccessDenied") {
                         credentialsVerified = true;
                     } else if (err?.name === "InvalidAccessKeyId" || err?.name === "SignatureDoesNotMatch") {
@@ -249,7 +260,6 @@ export async function POST(req: NextRequest) {
                     }
                 }
 
-                // 2. Only if S3 credentials were cryptographically accepted by Garage may we read exact flags from Admin API
                 if (credentialsVerified && process.env.GARAGE_ADMIN_TOKEN) {
                     const resolved = await resolvePhysicalBucketId(config.accessKeyId, params.bucket, req.signal);
                     if (resolved) {
@@ -263,7 +273,6 @@ export async function POST(req: NextRequest) {
                     break;
                 }
 
-                // Fallback S3 checks when Admin Token is not configured
                 try {
                     await client.send(new GetBucketCorsCommand({ Bucket: params.bucket }));
                     perms.owner = true;
@@ -274,7 +283,6 @@ export async function POST(req: NextRequest) {
                     }
                 }
 
-                // Cannot safely dry-run PutObject without Admin API; keep UI usable for verified keys
                 perms.write = true;
                 result = perms;
                 break;
@@ -351,7 +359,24 @@ export async function POST(req: NextRequest) {
                     stale: indexStatus.stale,
                 };
 
-                // Determine whether to attempt SQLite index search
+                const indexScopeHash = scope
+                    ? computeCursorScopeHash({
+                        kind: "index",
+                        accessKeyId: config.accessKeyId,
+                        bucket,
+                        bucketId: scope.bucketId,
+                        prefix,
+                        foldedQuery,
+                    })
+                    : null;
+                const scanScopeHash = computeCursorScopeHash({
+                    kind: "scan",
+                    accessKeyId: config.accessKeyId,
+                    bucket,
+                    prefix,
+                    foldedQuery,
+                });
+
                 let useIndex =
                     requestedMode !== "scan" &&
                     scope !== null &&
@@ -359,64 +384,36 @@ export async function POST(req: NextRequest) {
 
                 let decodedIndexCursor: IndexCursorPayload | null = null;
                 let decodedScanCursor: ScanCursorPayload | null = null;
+                // Preserve initial session expiration across pages instead of extending infinitely
+                let sessionExpiresAt = Date.now() + getCursorTtlMs();
 
                 if (rawCursor) {
-                    const indexScopeHash = scope
-                        ? computeCursorScopeHash({
-                            kind: "index",
-                            accessKeyId: config.accessKeyId,
-                            bucket,
-                            bucketId: scope.bucketId,
-                            prefix,
-                            foldedQuery,
-                        })
-                        : null;
-                    const scanScopeHash = computeCursorScopeHash({
-                        kind: "scan",
-                        accessKeyId: config.accessKeyId,
-                        bucket,
-                        prefix,
-                        foldedQuery,
+                    const verified = verifySearchCursorAuto(rawCursor, {
+                        indexScopeHash,
+                        scanScopeHash,
                     });
-
-                    // Verify cursor against its declared mode
-                    let verified = false;
-                    if (indexScopeHash && requestedMode !== "scan") {
-                        try {
-                            const p = verifySearchCursor(rawCursor, indexScopeHash, "index");
-                            decodedIndexCursor = p as IndexCursorPayload;
-                            useIndex = true;
-                            verified = true;
-                        } catch (e) {
-                            if (requestedMode === "index") throw e;
-                        }
-                    }
-                    if (!verified) {
-                        const p = verifySearchCursor(rawCursor, scanScopeHash, "scan");
-                        decodedScanCursor = p as ScanCursorPayload;
+                    sessionExpiresAt = verified.expiresAt;
+                    if (verified.kind === "index") {
+                        decodedIndexCursor = verified;
+                        useIndex = true;
+                    } else {
+                        decodedScanCursor = verified;
                         useIndex = false;
                     }
                 }
 
-                if (useIndex && scope) {
-                    const idxRes = searchIndexedObjects({
+                if (useIndex && scope && indexScopeHash) {
+                    const idxRes = await searchIndexedObjectsAsync({
                         scope,
                         query,
                         prefix,
                         limit,
                         generation: decodedIndexCursor?.generation || indexStatus.activeGeneration || undefined,
                         lastId: decodedIndexCursor?.lastId || 0,
+                        signal: req.signal,
                     });
 
                     if (idxRes.ok) {
-                        const indexScopeHash = computeCursorScopeHash({
-                            kind: "index",
-                            accessKeyId: config.accessKeyId,
-                            bucket,
-                            bucketId: scope.bucketId,
-                            prefix,
-                            foldedQuery,
-                        });
                         const nextCursor =
                             !idxRes.complete && idxRes.nextLastId !== null
                                 ? signSearchCursor({
@@ -425,14 +422,26 @@ export async function POST(req: NextRequest) {
                                     scopeHash: indexScopeHash,
                                     generation: idxRes.generation,
                                     lastId: idxRes.nextLastId,
-                                    expiresAt: Date.now() + getCursorTtlMs(),
+                                    expiresAt: sessionExpiresAt,
                                 })
                                 : null;
+
+                        // Bind search-time physical bucketId into every indexed item via signed downloadRef
+                        const signedItems = idxRes.items.map((item) => ({
+                            ...item,
+                            downloadRef: signDownloadRef({
+                                bucketId: scope.bucketId,
+                                key: item.Key,
+                                etag: item.ETag,
+                                accessKeyId: config.accessKeyId,
+                                expiresAt: sessionExpiresAt,
+                            }),
+                        }));
 
                         return NextResponse.json(
                             {
                                 mode: "index",
-                                items: idxRes.items,
+                                items: signedItems,
                                 nextCursor,
                                 complete: idxRes.complete,
                                 scannedObjects: idxRes.scannedObjects,
@@ -442,7 +451,6 @@ export async function POST(req: NextRequest) {
                         );
                     }
 
-                    // If caller was paginating a specific index generation that disappeared, ask to restart
                     if (decodedIndexCursor) {
                         return NextResponse.json(
                             { error: "Index generation expired during pagination; please re-run your search" },
@@ -450,7 +458,6 @@ export async function POST(req: NextRequest) {
                         );
                     }
 
-                    // Otherwise gracefully degrade to live S3 scan
                     console.warn("Search index unreadable, degrading to live scan:", idxRes.reason);
                 }
 
@@ -466,13 +473,6 @@ export async function POST(req: NextRequest) {
                         signal: req.signal,
                     });
 
-                    const scanScopeHash = computeCursorScopeHash({
-                        kind: "scan",
-                        accessKeyId: config.accessKeyId,
-                        bucket,
-                        prefix,
-                        foldedQuery,
-                    });
                     const nextCursor = !scanRes.complete
                         ? signSearchCursor({
                             version: 1,
@@ -481,7 +481,7 @@ export async function POST(req: NextRequest) {
                             pageToken: scanRes.nextPageToken,
                             lastConsumedKey: scanRes.lastConsumedKey,
                             scannedObjects: scanRes.scannedObjects,
-                            expiresAt: Date.now() + getCursorTtlMs(),
+                            expiresAt: sessionExpiresAt,
                         })
                         : null;
 
@@ -506,7 +506,6 @@ export async function POST(req: NextRequest) {
                 if (!params.bucket) {
                     return NextResponse.json({ error: "Bucket is required" }, { status: 400, headers: PRIVATE_NO_STORE });
                 }
-                // Live S3 read check before disclosing index metadata (e.g. object count)
                 await verifyS3ReadAccess(client, params.bucket, undefined, req.signal);
 
                 if (!isSearchIndexEnabled()) {
@@ -560,7 +559,6 @@ export async function POST(req: NextRequest) {
                     return NextResponse.json({ error: "Search index is disabled on this server" }, { status: 400, headers: PRIVATE_NO_STORE });
                 }
 
-                // Require a live-verified Garage Admin token (ordinary S3 users cannot trigger rebuilds)
                 const isAdmin = await verifyAdminToken(req.headers.get("authorization"), req.signal);
                 if (!isAdmin) {
                     return NextResponse.json({ error: "Admin authorization required to refresh search index" }, { status: 403, headers: PRIVATE_NO_STORE });
@@ -573,7 +571,7 @@ export async function POST(req: NextRequest) {
                 }
 
                 const scope = { clusterId: getTrustedClusterId(), bucketId: resolved.bucketId };
-                markIndexDirtyForScope(scope, "admin-refresh");
+                markIndexDirtyForScope(scope, "admin-refresh", { force: true });
                 const status = getIndexStatusForScope(scope);
                 return NextResponse.json(
                     {
@@ -598,23 +596,33 @@ export async function POST(req: NextRequest) {
                 if (!isSearchIndexEnabled()) {
                     return NextResponse.json({ marked: false }, { headers: PRIVATE_NO_STORE });
                 }
-                // Verify caller actually has access (prefer HeadObject on uploaded key if provided)
+
+                // Require live S3 credential verification AND explicit write permission on the bucket
                 if (typeof params.key === "string" && params.key) {
                     await client.send(
                         new HeadObjectCommand({ Bucket: params.bucket, Key: params.key }),
-                        { abortSignal: req.signal }
+                        { abortSignal: AbortSignal.timeout(getAuthTimeoutMs()) }
                     );
                 } else {
                     await verifyS3ReadAccess(client, params.bucket, undefined, req.signal);
                 }
 
-                const scope = await resolveIndexScope(config.accessKeyId, params.bucket, req.signal);
-                if (scope) {
-                    const status = getIndexStatusForScope(scope);
-                    if (status.state !== "disabled") {
-                        markIndexDirtyForScope(scope, "webui-upload");
-                        return NextResponse.json({ marked: true }, { headers: PRIVATE_NO_STORE });
-                    }
+                const resolved = await resolvePhysicalBucketId(config.accessKeyId, params.bucket, req.signal);
+                if (!resolved || !resolved.permissions.write) {
+                    return NextResponse.json(
+                        { error: "Write permission required to notify index update" },
+                        { status: 403, headers: PRIVATE_NO_STORE }
+                    );
+                }
+
+                const scope = { clusterId: getTrustedClusterId(), bucketId: resolved.bucketId };
+                const status = getIndexStatusForScope(scope);
+                if (status.state !== "disabled") {
+                    const writeRes = markIndexDirtyForScope(scope, "webui-upload", { force: false });
+                    return NextResponse.json(
+                        { marked: !writeRes.debounced, debounced: writeRes.debounced },
+                        { headers: PRIVATE_NO_STORE }
+                    );
                 }
                 return NextResponse.json({ marked: false }, { headers: PRIVATE_NO_STORE });
             }
@@ -623,11 +631,31 @@ export async function POST(req: NextRequest) {
                 if (!params.bucket || !params.key) {
                     return NextResponse.json({ error: "Bucket and key are required" }, { status: 400, headers: PRIVATE_NO_STORE });
                 }
-                // Verify caller S3 read access before issuing a download ticket
+
                 await verifyS3ReadAccess(client, params.bucket, undefined, req.signal);
 
                 let expectedBucketId: string | undefined;
-                if (params.indexed || process.env.GARAGE_ADMIN_TOKEN) {
+                let expectedEtag = typeof params.etag === "string" && params.etag ? params.etag : undefined;
+
+                // If downloadRef is supplied (or indexed download), verify search-time physical bucket identity
+                if (typeof params.downloadRef === "string" && params.downloadRef) {
+                    const ref = verifyDownloadRef(params.downloadRef, {
+                        accessKeyId: config.accessKeyId,
+                        key: params.key,
+                        etag: expectedEtag,
+                    });
+                    const resolved = await resolvePhysicalBucketId(config.accessKeyId, params.bucket, req.signal);
+                    if (!resolved || resolved.bucketId !== ref.bucketId) {
+                        return NextResponse.json(
+                            { error: "Bucket alias no longer points to the searched bucket; please re-run search" },
+                            { status: 409, headers: PRIVATE_NO_STORE }
+                        );
+                    }
+                    expectedBucketId = ref.bucketId;
+                    if (!expectedEtag && ref.etag) {
+                        expectedEtag = ref.etag;
+                    }
+                } else if (params.indexed || process.env.GARAGE_ADMIN_TOKEN) {
                     const resolved = await resolvePhysicalBucketId(config.accessKeyId, params.bucket, req.signal);
                     if (resolved) {
                         expectedBucketId = resolved.bucketId;
@@ -639,10 +667,50 @@ export async function POST(req: NextRequest) {
                     }
                 }
 
+                // Pre-check object existence and ETag before issuing browser download ticket
+                try {
+                    const headRes = await client.send(
+                        new HeadObjectCommand({
+                            Bucket: params.bucket,
+                            Key: params.key,
+                            IfMatch: expectedEtag,
+                        }),
+                        { abortSignal: AbortSignal.timeout(getAuthTimeoutMs()) }
+                    );
+                    if (expectedEtag && headRes.ETag && headRes.ETag !== expectedEtag) {
+                        return NextResponse.json(
+                            { error: "Object was modified since search; please refresh and retry download" },
+                            { status: 412, headers: PRIVATE_NO_STORE }
+                        );
+                    }
+                } catch (headErr: unknown) {
+                    const e = headErr as { name?: string; $metadata?: { httpStatusCode?: number } };
+                    const status = e?.$metadata?.httpStatusCode;
+                    if (status === 404 || e?.name === "NotFound" || e?.name === "NoSuchKey") {
+                        return NextResponse.json(
+                            { error: "Object no longer exists in bucket" },
+                            { status: 404, headers: PRIVATE_NO_STORE }
+                        );
+                    }
+                    if (status === 412 || e?.name === "PreconditionFailed") {
+                        return NextResponse.json(
+                            { error: "Object was modified since search; please refresh and retry download" },
+                            { status: 412, headers: PRIVATE_NO_STORE }
+                        );
+                    }
+                    if (status === 403 || e?.name === "AccessDenied") {
+                        return NextResponse.json(
+                            { error: "Access denied" },
+                            { status: 403, headers: PRIVATE_NO_STORE }
+                        );
+                    }
+                    throw headErr;
+                }
+
                 const { ticket, expiresAt } = createDownloadTicket({
                     bucket: params.bucket,
                     key: params.key,
-                    etag: typeof params.etag === "string" && params.etag ? params.etag : undefined,
+                    etag: expectedEtag,
                     endpoint: internalEndpoint,
                     region: s3Region,
                     accessKeyId: config.accessKeyId,
@@ -663,14 +731,14 @@ export async function POST(req: NextRequest) {
                 });
                 await client.send(delCmd);
 
-                // Best-effort dirty notification for indexed buckets
                 if (isSearchIndexEnabled()) {
                     try {
-                        const scope = await resolveIndexScope(config.accessKeyId, params.bucket, req.signal);
-                        if (scope) {
+                        const resolved = await resolvePhysicalBucketId(config.accessKeyId, params.bucket, req.signal);
+                        if (resolved && resolved.permissions.write) {
+                            const scope = { clusterId: getTrustedClusterId(), bucketId: resolved.bucketId };
                             const status = getIndexStatusForScope(scope);
                             if (status.state !== "disabled") {
-                                markIndexDirtyForScope(scope, "webui-delete");
+                                markIndexDirtyForScope(scope, "webui-delete", { force: false });
                             }
                         }
                     } catch {

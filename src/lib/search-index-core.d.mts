@@ -15,6 +15,11 @@ export type SearchIndexState =
   | "stale"
   | "failed";
 
+export interface RetiredGenerationEntry {
+  generation: string;
+  retiredAt: string;
+}
+
 export interface BucketIndexManifest {
   activeGeneration: string;
   indexedObjects: number;
@@ -22,6 +27,7 @@ export interface BucketIndexManifest {
   scanCompletedAt: string;
   schemaVersion: number;
   isKeyOrderMonotonic?: boolean;
+  retiredGenerations?: RetiredGenerationEntry[];
 }
 
 export interface BucketIndexStatus {
@@ -61,16 +67,36 @@ export type IndexQueryResult = IndexQuerySuccess | IndexQueryFailure;
 export function foldNameCore(value: string): string;
 export function extractFilenameCore(key: string): string;
 export function compareUtf8KeysCore(a: string, b: string): number;
+export function resolveTrustedClusterIdCore(env?: NodeJS.ProcessEnv): string;
+export function getAllowedS3EndpointOriginsCore(env?: NodeJS.ProcessEnv): Set<string>;
+export function isAllowedS3EndpointCore(candidate: string, env?: NodeJS.ProcessEnv): boolean;
+export function resolvePhysicalBucketIdCore(params: {
+  adminBaseUrl?: string;
+  adminToken?: string;
+  accessKeyId: string;
+  bucketNameOrAlias: string;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}): Promise<{ bucketId: string; permissions: { read: boolean; write: boolean; owner: boolean } } | null>;
 export function computePrefixUpperBound(prefix: string): string | null;
 export function escapeFts5LiteralPhrase(foldedQuery: string): string;
 export function isSearchIndexEnabled(env?: NodeJS.ProcessEnv): boolean;
 export function getSearchIndexRootDir(env?: NodeJS.ProcessEnv): string;
 export function getBucketIndexDir(scope: IndexScopeLike, rootDir?: string): string;
 export function readBucketManifest(scope: IndexScopeLike, rootDir?: string): BucketIndexManifest | null;
-export function readDirtyMarker(scope: IndexScopeLike, rootDir?: string): { requestedAt: string; reason: string } | null;
-export function writeDirtyMarker(scope: IndexScopeLike, reason?: string, rootDir?: string): { requestedAt: string; reason: string };
+export function readDirtyMarker(scope: IndexScopeLike, rootDir?: string): { requestedAt: string; reason: string; force?: boolean } | null;
+export function writeDirtyMarker(
+  scope: IndexScopeLike,
+  reason?: string,
+  rootDir?: string,
+  options?: { force?: boolean; cooldownMs?: number }
+): { requestedAt: string; reason: string; debounced: boolean };
 export function clearDirtyMarker(scope: IndexScopeLike, rootDir?: string): void;
 export function isBucketConfiguredForIndex(bucketId: string, configPath?: string): boolean;
+export function checkAvailableDiskSpace(
+  targetDir: string,
+  minFreeBytes?: number
+): { ok: boolean; freeBytes: number | null; threshold?: number };
 
 export function getBucketIndexStatus(
   scope: IndexScopeLike,
@@ -96,7 +122,7 @@ export function querySearchIndex(options: {
 
 export function cleanupOldGenerations(
   scope: IndexScopeLike,
-  options?: { rootDir?: string; retentionMs?: number }
+  options?: { rootDir?: string; retentionMs?: number; nowMs?: number }
 ): number;
 
 export function buildBucketIndexGeneration(
@@ -107,6 +133,8 @@ export function buildBucketIndexGeneration(
     rootDir?: string;
     listRequestsPerSecond?: number;
     retentionMs?: number;
+    minFreeBytes?: number;
     signal?: AbortSignal;
+    verifyBucketIdentity?: (stage: "pre-build" | "pre-publish") => Promise<void>;
   }
 ): Promise<{ skipped: boolean; reason?: string; manifest?: BucketIndexManifest; pagesFetched?: number }>;

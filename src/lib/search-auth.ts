@@ -1,5 +1,11 @@
 import crypto from "node:crypto";
 import { S3Client, ListObjectsV2Command } from "@aws-sdk/client-s3";
+import {
+  getAllowedS3EndpointOriginsCore,
+  isAllowedS3EndpointCore,
+  resolvePhysicalBucketIdCore,
+  resolveTrustedClusterIdCore,
+} from "./search-index-core.mjs";
 
 export class SearchAuthError extends Error {
   status: number;
@@ -38,6 +44,15 @@ export interface IndexCursorPayload {
 
 export type SearchCursorPayload = ScanCursorPayload | IndexCursorPayload;
 
+export interface DownloadRefPayload {
+  version: 1;
+  bucketId: string;
+  key: string;
+  etag: string | null;
+  accessKeyId: string;
+  expiresAt: number;
+}
+
 const GLOBAL_KEY = "__garageSearchRuntimeState" as const;
 
 interface SearchRuntimeState {
@@ -72,48 +87,23 @@ export function getCursorTtlMs(): number {
   return Math.floor(seconds * 1000);
 }
 
-/**
- * Returns the set of trusted S3 endpoint origins allowed by server configuration.
- */
-export function getAllowedS3EndpointOrigins(): Set<string> {
-  const origins = new Set<string>();
-  const primary = process.env.S3_API_ENDPOINT || "http://localhost:3900";
-  const rawList = [primary, ...(process.env.ALLOWED_S3_ENDPOINTS || "").split(",")];
-
-  for (const item of rawList) {
-    const trimmed = item.trim();
-    if (!trimmed) continue;
-    try {
-      const parsed = new URL(trimmed);
-      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-        origins.add(parsed.origin.toLowerCase());
-      }
-    } catch {
-      // ignore invalid configured entries
-    }
-  }
-  return origins;
+export function getAuthTimeoutMs(): number {
+  const ms = Number(process.env.SEARCH_AUTH_TIMEOUT_MS || 5000);
+  if (!Number.isFinite(ms) || ms < 500) return 5000;
+  return Math.floor(ms);
 }
 
-/**
- * Validates that a candidate endpoint URL belongs to the trusted server allowlist.
- * Prevents SSRF via client-supplied endpoints.
- */
+function combineSignalWithTimeout(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(Math.max(100, timeoutMs));
+  return signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+}
+
+export function getAllowedS3EndpointOrigins(): Set<string> {
+  return getAllowedS3EndpointOriginsCore(process.env);
+}
+
 export function isAllowedS3Endpoint(candidate: string): boolean {
-  if (!candidate) return false;
-  try {
-    const parsed = new URL(candidate);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      return false;
-    }
-    if (parsed.username || parsed.password) {
-      return false;
-    }
-    const allowed = getAllowedS3EndpointOrigins();
-    return allowed.has(parsed.origin.toLowerCase());
-  } catch {
-    return false;
-  }
+  return isAllowedS3EndpointCore(candidate, process.env);
 }
 
 /**
@@ -137,33 +127,24 @@ export function resolveTrustedS3Endpoint(requestedEndpoint?: string): string {
 }
 
 /**
- * Computes a deterministic, filesystem-safe cluster identifier from server config.
+ * Shared deterministic cluster identifier (identical to index-worker.mjs).
  */
 export function getTrustedClusterId(): string {
-  const explicit = process.env.SEARCH_INDEX_CLUSTER_ID?.trim();
-  if (explicit) {
-    const sanitized = explicit.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 64);
-    if (sanitized) return sanitized;
-  }
-  const adminBase = (process.env.GARAGE_API_BASE_URL || "http://localhost:3903").trim();
-  try {
-    const origin = new URL(adminBase).origin.toLowerCase();
-    return "cluster-" + crypto.createHash("sha256").update(origin).digest("hex").slice(0, 12);
-  } catch {
-    return "default";
-  }
+  return resolveTrustedClusterIdCore(process.env);
 }
 
 /**
- * Live S3 authorization check using the caller's actual S3 credentials.
- * Must pass before reading any persistent index or issuing a download ticket.
+ * Live S3 authorization check using the caller's actual S3 credentials,
+ * bounded by a hard timeout.
  */
 export async function verifyS3ReadAccess(
   client: S3Client,
   bucket: string,
   prefix?: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  timeoutMs: number = getAuthTimeoutMs()
 ): Promise<void> {
+  const effectiveSignal = combineSignalWithTimeout(signal, timeoutMs);
   try {
     await client.send(
       new ListObjectsV2Command({
@@ -171,12 +152,15 @@ export async function verifyS3ReadAccess(
         Prefix: prefix || undefined,
         MaxKeys: 1,
       }),
-      signal ? { abortSignal: signal } : undefined
+      { abortSignal: effectiveSignal }
     );
   } catch (err: unknown) {
     const e = err as { name?: string; message?: string; $metadata?: { httpStatusCode?: number } };
-    if (e?.name === "AbortError") {
+    if (signal?.aborted) {
       throw new SearchAuthError("Request aborted", 499, "ABORTED");
+    }
+    if (e?.name === "TimeoutError" || (e?.name === "AbortError" && effectiveSignal.aborted)) {
+      throw new SearchAuthError("S3 authorization check timed out", 504, "AUTH_TIMEOUT");
     }
     const status = e?.$metadata?.httpStatusCode;
     if (
@@ -191,70 +175,35 @@ export async function verifyS3ReadAccess(
     if (status === 404 || e?.name === "NoSuchBucket") {
       throw new SearchAuthError("Bucket not found", 404, "NO_SUCH_BUCKET");
     }
-    throw new SearchAuthError(e?.message || "Failed to verify S3 access", status && status >= 400 ? status : 502, "S3_AUTH_ERROR");
+    throw new SearchAuthError(
+      e?.message || "Failed to verify S3 access",
+      status && status >= 400 ? status : 502,
+      "S3_AUTH_ERROR"
+    );
   }
 }
 
-export interface GarageKeyBucketEntry {
-  id: string;
-  globalAliases?: string[];
-  localAliases?: string[];
-  permissions?: {
-    read?: boolean;
-    write?: boolean;
-    owner?: boolean;
-  };
-}
-
 /**
- * Resolves the physical Garage bucket ID for a given (accessKeyId, bucketNameOrAlias) pair.
- * Follows Garage S3 resolution precedence: localAlias -> globalAlias -> physical bucket ID.
- * Returns null if Admin API is unavailable or cannot reliably identify the bucket.
+ * Resolves physical Garage bucket ID via Admin API (localAlias -> globalAlias -> id),
+ * bounded by a hard timeout.
  */
 export async function resolvePhysicalBucketId(
   accessKeyId: string,
   bucketNameOrAlias: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  timeoutMs: number = getAuthTimeoutMs()
 ): Promise<{ bucketId: string; permissions: { read: boolean; write: boolean; owner: boolean } } | null> {
   const adminToken = process.env.GARAGE_ADMIN_TOKEN;
   if (!adminToken) return null;
 
-  const garageEndpoint = (process.env.GARAGE_API_BASE_URL || "http://localhost:3903").replace(/\/+$/, "");
-  try {
-    const res = await fetch(
-      `${garageEndpoint}/v2/GetKeyInfo?id=${encodeURIComponent(accessKeyId)}`,
-      {
-        headers: { Authorization: `Bearer ${adminToken}` },
-        signal,
-      }
-    );
-    if (!res.ok) return null;
-    const keyData = (await res.json()) as { buckets?: GarageKeyBucketEntry[] };
-    const buckets = Array.isArray(keyData.buckets) ? keyData.buckets : [];
-
-    // 1. Local alias takes precedence for a key in Garage S3
-    let matched = buckets.find((b) => b.localAliases?.includes(bucketNameOrAlias));
-    // 2. Global alias
-    if (!matched) {
-      matched = buckets.find((b) => b.globalAliases?.includes(bucketNameOrAlias));
-    }
-    // 3. Direct physical bucket ID
-    if (!matched) {
-      matched = buckets.find((b) => b.id === bucketNameOrAlias);
-    }
-
-    if (!matched || !matched.id) return null;
-    return {
-      bucketId: matched.id,
-      permissions: {
-        read: Boolean(matched.permissions?.read),
-        write: Boolean(matched.permissions?.write),
-        owner: Boolean(matched.permissions?.owner),
-      },
-    };
-  } catch {
-    return null;
-  }
+  return resolvePhysicalBucketIdCore({
+    adminBaseUrl: process.env.GARAGE_API_BASE_URL || "http://localhost:3903",
+    adminToken,
+    accessKeyId,
+    bucketNameOrAlias,
+    signal,
+    timeoutMs,
+  });
 }
 
 export async function resolveIndexScope(
@@ -273,7 +222,11 @@ export async function resolveIndexScope(
 /**
  * Verifies that an incoming HTTP request carries a valid Garage Admin bearer token.
  */
-export async function verifyAdminToken(authHeader: string | null, signal?: AbortSignal): Promise<boolean> {
+export async function verifyAdminToken(
+  authHeader: string | null,
+  signal?: AbortSignal,
+  timeoutMs: number = getAuthTimeoutMs()
+): Promise<boolean> {
   if (!authHeader) return false;
   const match = authHeader.match(/^Bearer\s+(.+)$/i);
   if (!match) return false;
@@ -281,10 +234,12 @@ export async function verifyAdminToken(authHeader: string | null, signal?: Abort
   if (!token) return false;
 
   const garageEndpoint = (process.env.GARAGE_API_BASE_URL || "http://localhost:3903").replace(/\/+$/, "");
+  const effectiveSignal = combineSignalWithTimeout(signal, timeoutMs);
   try {
     const res = await fetch(`${garageEndpoint}/v2/GetClusterStatus`, {
       headers: { Authorization: `Bearer ${token}` },
-      signal,
+      redirect: "manual",
+      signal: effectiveSignal,
     });
     return res.ok;
   } catch {
@@ -292,10 +247,6 @@ export async function verifyAdminToken(authHeader: string | null, signal?: Abort
   }
 }
 
-/**
- * Computes the binding hash for a search cursor so it cannot be replayed across users,
- * buckets, prefixes, queries, or modes.
- */
 export function computeCursorScopeHash(params: {
   accessKeyId: string;
   bucket: string;
@@ -315,7 +266,7 @@ export function computeCursorScopeHash(params: {
   return crypto.createHash("sha256").update(input).digest("base64url");
 }
 
-export function signSearchCursor(payload: SearchCursorPayload): string {
+function signTokenPayload(payload: unknown): string {
   const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
   const sig = crypto
     .createHmac("sha256", getCursorSigningKey())
@@ -324,17 +275,13 @@ export function signSearchCursor(payload: SearchCursorPayload): string {
   return `${encoded}.${sig}`;
 }
 
-export function verifySearchCursor(
-  cursor: string,
-  expectedScopeHash: string,
-  expectedKind?: "scan" | "index"
-): SearchCursorPayload {
-  if (typeof cursor !== "string" || !cursor.includes(".")) {
-    throw new SearchAuthError("Invalid search cursor", 400, "INVALID_CURSOR");
+function verifySignedTokenPayload<T>(token: string, errorLabel: string): T {
+  if (typeof token !== "string" || !token.includes(".")) {
+    throw new SearchAuthError(`Invalid ${errorLabel}`, 400, "INVALID_CURSOR");
   }
-  const parts = cursor.split(".");
+  const parts = token.split(".");
   if (parts.length !== 2) {
-    throw new SearchAuthError("Invalid search cursor format", 400, "INVALID_CURSOR");
+    throw new SearchAuthError(`Invalid ${errorLabel} format`, 400, "INVALID_CURSOR");
   }
   const [encoded, providedSig] = parts;
   const expectedSig = crypto
@@ -348,35 +295,80 @@ export function verifySearchCursor(
     providedBuf.length !== expectedBuf.length ||
     !crypto.timingSafeEqual(providedBuf, expectedBuf)
   ) {
-    throw new SearchAuthError("Invalid search cursor signature", 400, "INVALID_CURSOR");
+    throw new SearchAuthError(`Invalid ${errorLabel} signature`, 400, "INVALID_CURSOR");
   }
 
-  let parsed: SearchCursorPayload;
   try {
-    parsed = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8")) as SearchCursorPayload;
+    return JSON.parse(Buffer.from(encoded, "base64url").toString("utf8")) as T;
   } catch {
-    throw new SearchAuthError("Corrupted search cursor", 400, "INVALID_CURSOR");
+    throw new SearchAuthError(`Corrupted ${errorLabel}`, 400, "INVALID_CURSOR");
   }
+}
 
-  if (!parsed || parsed.version !== 1) {
+export function signSearchCursor(payload: SearchCursorPayload): string {
+  return signTokenPayload(payload);
+}
+
+/**
+ * Verifies a signed search cursor and dispatches strictly by its signed `kind`,
+ * allowing pagination to continue cleanly even if page 1 degraded from index -> scan.
+ */
+export function verifySearchCursorAuto(
+  cursor: string,
+  expectedScopes: { indexScopeHash: string | null; scanScopeHash: string }
+): SearchCursorPayload {
+  const parsed = verifySignedTokenPayload<SearchCursorPayload>(cursor, "search cursor");
+
+  if (!parsed || parsed.version !== 1 || (parsed.kind !== "index" && parsed.kind !== "scan")) {
     throw new SearchAuthError("Unsupported search cursor version", 400, "INVALID_CURSOR");
   }
   if (typeof parsed.expiresAt !== "number" || Date.now() > parsed.expiresAt) {
     throw new SearchAuthError("Search cursor expired; please start a new search", 400, "CURSOR_EXPIRED");
   }
-  if (parsed.scopeHash !== expectedScopeHash) {
-    throw new SearchAuthError("Search cursor does not match request scope", 400, "CURSOR_MISMATCH");
-  }
-  if (expectedKind && parsed.kind !== expectedKind) {
-    throw new SearchAuthError("Search cursor mode mismatch", 400, "CURSOR_MISMATCH");
+
+  if (parsed.kind === "index") {
+    if (!expectedScopes.indexScopeHash || parsed.scopeHash !== expectedScopes.indexScopeHash) {
+      throw new SearchAuthError("Search cursor does not match request scope", 400, "CURSOR_MISMATCH");
+    }
+  } else {
+    if (parsed.scopeHash !== expectedScopes.scanScopeHash) {
+      throw new SearchAuthError("Search cursor does not match request scope", 400, "CURSOR_MISMATCH");
+    }
   }
 
   return parsed;
 }
 
 /**
+ * Signs an indexed search result's physical object identity so download-ticket
+ * can prove the alias has not been rebound between search time and download time.
+ */
+export function signDownloadRef(payload: Omit<DownloadRefPayload, "version">): string {
+  return signTokenPayload({ version: 1, ...payload });
+}
+
+export function verifyDownloadRef(
+  token: string,
+  expected: { accessKeyId: string; key: string; etag?: string | null }
+): DownloadRefPayload {
+  const parsed = verifySignedTokenPayload<DownloadRefPayload>(token, "download reference");
+  if (!parsed || parsed.version !== 1 || !parsed.bucketId || !parsed.key || !parsed.accessKeyId) {
+    throw new SearchAuthError("Invalid download reference", 400, "INVALID_DOWNLOAD_REF");
+  }
+  if (typeof parsed.expiresAt !== "number" || Date.now() > parsed.expiresAt) {
+    throw new SearchAuthError("Search result reference expired; please re-run search", 400, "DOWNLOAD_REF_EXPIRED");
+  }
+  if (parsed.accessKeyId !== expected.accessKeyId || parsed.key !== expected.key) {
+    throw new SearchAuthError("Download reference does not match request", 403, "DOWNLOAD_REF_MISMATCH");
+  }
+  if (expected.etag && parsed.etag && parsed.etag !== expected.etag) {
+    throw new SearchAuthError("Download reference ETag mismatch", 412, "DOWNLOAD_REF_MISMATCH");
+  }
+  return parsed;
+}
+
+/**
  * Acquires a concurrency slot for an on-demand S3 scan.
- * Enforces both global and per-user concurrency budgets.
  */
 export function acquireScanSlot(accessKeyId: string): () => void {
   const state = getRuntimeState();

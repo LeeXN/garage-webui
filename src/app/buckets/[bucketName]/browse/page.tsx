@@ -31,6 +31,9 @@ import {
   Database,
   Loader2,
   RefreshCw,
+  ChevronLeft,
+  ChevronRight,
+  Square,
 } from "lucide-react"
 import { format } from "date-fns"
 import { formatBytes } from "@/lib/utils"
@@ -91,12 +94,15 @@ export default function BucketBrowserPage() {
     router.push(qs ? `${pathname}?${qs}` : pathname)
   }, [searchParams, pathname, router])
 
+  // Page-by-page directory browser state (avoids unbounded DOM accumulation)
   const [objects, setObjects] = useState<S3Object[]>([])
   const [folders, setFolders] = useState<S3Prefix[]>([])
+  const [browsePage, setBrowsePage] = useState(1)
+  const [browsePageTokens, setBrowsePageTokens] = useState<(string | null)[]>([null])
   const [listNextToken, setListNextToken] = useState<string | null>(null)
   const [listIsTruncated, setListIsTruncated] = useState(false)
   const [isLoading, setIsLoading] = useState(false)
-  const [isLoadingMore, setIsLoadingMore] = useState(false)
+
   const [uploading, setUploading] = useState(false)
   const [uploadProgress, setUploadProgress] = useState(0)
   const [uploadSpeed, setUploadSpeed] = useState(0)
@@ -151,14 +157,9 @@ export default function BucketBrowserPage() {
     }
   }, [bucketInfo, mode, s3Credentials])
 
-  const fetchObjects = useCallback(async (continuationToken?: string) => {
+  const fetchObjects = useCallback(async (continuationToken: string | null = null, targetPage = 1) => {
     if (!config) return
-    const append = Boolean(continuationToken)
-    if (append) {
-      setIsLoadingMore(true)
-    } else {
-      setIsLoading(true)
-    }
+    setIsLoading(true)
     try {
       const res = await fetch("/api/s3", {
         method: "POST",
@@ -179,21 +180,22 @@ export default function BucketBrowserPage() {
         throw new Error(errorData.error || res.statusText)
       }
       const data = await res.json()
-      const newObjects: S3Object[] = data.Contents || []
-      const newFolders: S3Prefix[] = data.CommonPrefixes || []
+      setObjects(data.Contents || [])
+      setFolders(data.CommonPrefixes || [])
+      setBrowsePage(targetPage)
 
-      if (append) {
-        setObjects((prev) => [...prev, ...newObjects])
-        setFolders((prev) => {
-          const seen = new Set(prev.map((f) => f.Prefix))
-          return [...prev, ...newFolders.filter((f) => !seen.has(f.Prefix))]
+      const hasMore = Boolean(data.IsTruncated && data.NextContinuationToken)
+      setListIsTruncated(hasMore)
+      setListNextToken(hasMore ? data.NextContinuationToken : null)
+      if (targetPage === 1) {
+        setBrowsePageTokens(hasMore ? [null, data.NextContinuationToken] : [null])
+      } else if (hasMore) {
+        setBrowsePageTokens((prev) => {
+          const copy = prev.slice(0, targetPage)
+          copy[targetPage] = data.NextContinuationToken
+          return copy
         })
-      } else {
-        setObjects(newObjects)
-        setFolders(newFolders)
       }
-      setListIsTruncated(Boolean(data.IsTruncated && data.NextContinuationToken))
-      setListNextToken(data.NextContinuationToken || null)
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : String(error)
       if (msg.includes("Access Denied") || msg.includes("AccessDenied")) {
@@ -215,17 +217,21 @@ export default function BucketBrowserPage() {
       }
     } finally {
       setIsLoading(false)
-      setIsLoadingMore(false)
     }
   }, [config, bucketName, prefix])
 
   useEffect(() => {
     if (config) {
-      fetchObjects()
+      fetchObjects(null, 1)
     }
   }, [config, fetchObjects])
 
-  const handleDownload = async (key: string, etag?: string | null, indexed?: boolean) => {
+  const handleDownload = async (
+    key: string,
+    etag?: string | null,
+    indexed?: boolean,
+    downloadRef?: string
+  ) => {
     try {
       const res = await fetch("/api/s3", {
         method: "POST",
@@ -238,6 +244,7 @@ export default function BucketBrowserPage() {
             key,
             etag: etag || undefined,
             indexed: Boolean(indexed),
+            downloadRef: downloadRef || undefined,
           }
         })
       })
@@ -302,7 +309,7 @@ export default function BucketBrowserPage() {
       })
       if (!res.ok) throw new Error((await res.json()).error)
       toast.success("Object deleted")
-      fetchObjects()
+      fetchObjects(null, 1)
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : String(error)
       toast.error("Failed to delete object: " + msg)
@@ -393,7 +400,6 @@ export default function BucketBrowserPage() {
         xhr.send(file)
       })
 
-      // Notify server best-effort so search index worker knows bucket changed
       fetch("/api/s3", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -405,7 +411,7 @@ export default function BucketBrowserPage() {
       }).catch(() => {})
 
       toast.success("File uploaded")
-      fetchObjects()
+      fetchObjects(null, 1)
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : String(error)
       if (msg.includes("Network error") || msg.includes("CORS")) {
@@ -486,6 +492,11 @@ export default function BucketBrowserPage() {
   }
 
   const breadcrumbs = prefix.split("/").filter(Boolean)
+  const totalBucketObjects = typeof bucketInfo?.objects === "number" && bucketInfo.objects > 0 ? bucketInfo.objects : null
+  const scanPercent =
+    totalBucketObjects && typeof search.scannedObjects === "number" && search.submittedScope === "bucket"
+      ? Math.min(100, (search.scannedObjects / totalBucketObjects) * 100)
+      : null
 
   const renderIndexBadge = () => {
     const idx = search.indexStatus
@@ -588,7 +599,7 @@ export default function BucketBrowserPage() {
               </Link>
             </Button>
           )}
-          <Button variant="outline" size="icon" onClick={() => fetchObjects()} title="Refresh">
+          <Button variant="outline" size="icon" onClick={() => fetchObjects(null, 1)} title="Refresh">
             <RotateCw className={`w-4 h-4 ${isLoading ? "animate-spin" : ""}`} />
           </Button>
           <div className="relative">
@@ -652,7 +663,7 @@ export default function BucketBrowserPage() {
       {/* Recursive Object Search Bar */}
       {config && permissions.read && (
         <Card>
-          <CardContent className="p-3">
+          <CardContent className="p-3 space-y-3">
             <form onSubmit={handleSearchSubmit} className="flex flex-wrap items-center gap-2">
               <div className="relative flex-1 min-w-[220px]">
                 <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
@@ -712,27 +723,62 @@ export default function BucketBrowserPage() {
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="auto">Auto Mode</SelectItem>
-                  <SelectItem value="index" disabled={!search.indexStatus?.enabled || (search.indexStatus.state !== "ready" && search.indexStatus.state !== "refreshing")}>
+                  <SelectItem
+                    value="index"
+                    disabled={
+                      !search.indexStatus?.enabled ||
+                      search.indexStatus.stale ||
+                      (search.indexStatus.state !== "ready" && search.indexStatus.state !== "refreshing")
+                    }
+                  >
                     Index Search
                   </SelectItem>
                   <SelectItem value="scan">Live Scan</SelectItem>
                 </SelectContent>
               </Select>
 
-              <Button type="submit" disabled={search.isSearching || !search.queryInput}>
-                {search.isSearching ? (
-                  <>
-                    <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-                    Searching...
-                  </>
-                ) : (
-                  <>
-                    <Search className="h-4 w-4 mr-2" />
-                    Search
-                  </>
-                )}
-              </Button>
+              {search.isSearching ? (
+                <Button type="button" variant="destructive" onClick={search.cancelInFlight}>
+                  <Square className="h-3.5 w-3.5 mr-2 fill-current" />
+                  Cancel
+                </Button>
+              ) : (
+                <Button type="submit" disabled={!search.queryInput}>
+                  <Search className="h-4 w-4 mr-2" />
+                  Search
+                </Button>
+              )}
             </form>
+
+            {/* Live auto-continuing scan progress bar */}
+            {search.isSearching && (
+              <div className="space-y-1.5 pt-1">
+                <div className="flex items-center justify-between text-xs text-muted-foreground">
+                  <span className="flex items-center gap-1.5">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    Scanning for <code>{search.submittedQuery}</code>...{" "}
+                    {typeof search.scannedObjects === "number" && (
+                      <>
+                        {search.scannedObjects.toLocaleString()}
+                        {totalBucketObjects && search.submittedScope === "bucket"
+                          ? ` / ${totalBucketObjects.toLocaleString()}`
+                          : ""}{" "}
+                        objects scanned
+                      </>
+                    )}
+                    {" · "}
+                    {search.items.length} matches on page {search.currentPage}
+                  </span>
+                  {scanPercent !== null && <span>{scanPercent.toFixed(1)}%</span>}
+                </div>
+                <div className="h-1.5 bg-secondary rounded-full overflow-hidden">
+                  <div
+                    className={`h-full bg-primary transition-all duration-300 ${scanPercent === null ? "w-full animate-pulse" : ""}`}
+                    style={scanPercent !== null ? { width: `${scanPercent}%` } : undefined}
+                  />
+                </div>
+              </div>
+            )}
           </CardContent>
         </Card>
       )}
@@ -756,17 +802,19 @@ export default function BucketBrowserPage() {
         </Card>
       )}
 
-      {/* Search Results View */}
+      {/* Search Results View (true page-by-page pagination) */}
       {search.isSearchActive ? (
         <Card>
           <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b bg-muted/20">
             <div className="flex flex-wrap items-center gap-2 text-sm">
               <span className="font-semibold">
-                Search results ({search.items.length}{!search.complete ? "+" : ""})
+                Page {search.currentPage} ({search.items.length} items)
               </span>
               <span className="text-muted-foreground">
                 for <code className="bg-muted px-1 rounded">{search.submittedQuery}</code>
-                {search.scope === "prefix" && prefix ? ` in ${prefix}` : " in entire bucket"}
+                {search.submittedScope === "prefix" && search.submittedPrefix
+                  ? ` in ${search.submittedPrefix}`
+                  : " in entire bucket"}
               </span>
               {search.activeMode && (
                 <Badge variant="outline" className="text-xs font-normal">
@@ -777,6 +825,11 @@ export default function BucketBrowserPage() {
                 <span className="text-xs text-muted-foreground">
                   ({search.scannedObjects.toLocaleString()} objects scanned)
                 </span>
+              )}
+              {search.wasCancelled && (
+                <Badge variant="secondary" className="text-xs font-normal">
+                  Cancelled
+                </Badge>
               )}
             </div>
             <div className="flex items-center gap-2">
@@ -824,7 +877,14 @@ export default function BucketBrowserPage() {
                         <Button
                           variant="ghost"
                           size="icon"
-                          onClick={() => handleDownload(obj.Key, obj.ETag, search.activeMode === "index")}
+                          onClick={() =>
+                            handleDownload(
+                              obj.Key,
+                              obj.ETag,
+                              search.activeMode === "index",
+                              obj.downloadRef
+                            )
+                          }
                           title="Download file"
                         >
                           <Download className="h-4 w-4" />
@@ -875,33 +935,40 @@ export default function BucketBrowserPage() {
                 {!search.isSearching && search.items.length === 0 && !search.complete && (
                   <TableRow>
                     <TableCell colSpan={5} className="text-center h-24 text-muted-foreground">
-                      No matches found in the scanned pages so far ({(search.scannedObjects ?? 0).toLocaleString()} objects scanned). Click &ldquo;Continue Searching&rdquo; below to scan further.
+                      Search paused after scanning {(search.scannedObjects ?? 0).toLocaleString()} objects. Click &ldquo;Next Page&rdquo; to continue scanning.
                     </TableCell>
                   </TableRow>
                 )}
               </TableBody>
             </Table>
 
-            {!search.complete && search.nextCursor && (
-              <div className="flex items-center justify-center p-4 border-t">
-                <Button onClick={search.loadMore} disabled={search.isSearching} variant="outline">
-                  {search.isSearching ? (
-                    <>
-                      <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-                      Searching...
-                    </>
-                  ) : search.items.length === 0 ? (
-                    "Continue Searching"
-                  ) : (
-                    "Load More Results"
-                  )}
+            {(search.hasPrevPage || search.hasNextPage) && (
+              <div className="flex items-center justify-between px-4 py-3 border-t">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={search.goToPrevPage}
+                  disabled={!search.hasPrevPage || search.isSearching}
+                >
+                  <ChevronLeft className="h-4 w-4 mr-1" />
+                  Previous Page
+                </Button>
+                <span className="text-xs text-muted-foreground">Page {search.currentPage}</span>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={search.goToNextPage}
+                  disabled={!search.hasNextPage || search.isSearching}
+                >
+                  {search.items.length === 0 ? "Continue Searching" : "Next Page"}
+                  <ChevronRight className="h-4 w-4 ml-1" />
                 </Button>
               </div>
             )}
           </CardContent>
         </Card>
       ) : (
-        /* Normal Directory Browser View */
+        /* Normal Directory Browser View (page-by-page pagination) */
         <Card>
           <CardContent className="p-0">
             <Table>
@@ -915,7 +982,7 @@ export default function BucketBrowserPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {prefix && (
+                {prefix && browsePage === 1 && (
                   <TableRow className="cursor-pointer hover:bg-muted/50" onClick={navigateUp}>
                     <TableCell><Folder className="h-4 w-4 text-muted-foreground" /></TableCell>
                     <TableCell colSpan={4}>..</TableCell>
@@ -963,21 +1030,29 @@ export default function BucketBrowserPage() {
               </TableBody>
             </Table>
 
-            {listIsTruncated && listNextToken && (
-              <div className="flex items-center justify-center p-4 border-t">
+            {(browsePage > 1 || (listIsTruncated && listNextToken)) && (
+              <div className="flex items-center justify-between px-4 py-3 border-t">
                 <Button
                   variant="outline"
-                  onClick={() => fetchObjects(listNextToken)}
-                  disabled={isLoadingMore}
+                  size="sm"
+                  onClick={() => {
+                    const prevPage = browsePage - 1
+                    fetchObjects(browsePageTokens[prevPage - 1] ?? null, prevPage)
+                  }}
+                  disabled={browsePage <= 1 || isLoading}
                 >
-                  {isLoadingMore ? (
-                    <>
-                      <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-                      Loading more...
-                    </>
-                  ) : (
-                    "Load More Objects"
-                  )}
+                  <ChevronLeft className="h-4 w-4 mr-1" />
+                  Previous Page
+                </Button>
+                <span className="text-xs text-muted-foreground">Page {browsePage}</span>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => listNextToken && fetchObjects(listNextToken, browsePage + 1)}
+                  disabled={!listIsTruncated || !listNextToken || isLoading}
+                >
+                  Next Page
+                  <ChevronRight className="h-4 w-4 ml-1" />
                 </Button>
               </div>
             )}

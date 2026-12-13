@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -19,8 +20,121 @@ export function compareUtf8KeysCore(a, b) {
 }
 
 /**
+ * Shared deterministic Cluster ID resolver used by BOTH WebUI and index-worker.mjs.
+ * Never trusts an arbitrary per-config clusterId override that could diverge from WebUI.
+ */
+export function resolveTrustedClusterIdCore(env = process.env) {
+  const explicit = env.SEARCH_INDEX_CLUSTER_ID?.trim();
+  if (explicit) {
+    const sanitized = explicit.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 64);
+    if (sanitized) return sanitized;
+  }
+  const adminBase = (env.GARAGE_API_BASE_URL || "http://localhost:3903").trim();
+  try {
+    const origin = new URL(adminBase).origin.toLowerCase();
+    return "cluster-" + crypto.createHash("sha256").update(origin).digest("hex").slice(0, 12);
+  } catch {
+    return "default";
+  }
+}
+
+/**
+ * Shared server-configured S3 endpoint allowlist used by WebUI, s3-proxy, and index-worker.
+ */
+export function getAllowedS3EndpointOriginsCore(env = process.env) {
+  const origins = new Set();
+  const primary = env.S3_API_ENDPOINT || "http://localhost:3900";
+  const rawList = [primary, ...(env.ALLOWED_S3_ENDPOINTS || "").split(",")];
+
+  for (const item of rawList) {
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        origins.add(parsed.origin.toLowerCase());
+      }
+    } catch {
+      // ignore invalid configured entries
+    }
+  }
+  return origins;
+}
+
+export function isAllowedS3EndpointCore(candidate, env = process.env) {
+  if (!candidate) return false;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    if (parsed.username || parsed.password) {
+      return false;
+    }
+    return getAllowedS3EndpointOriginsCore(env).has(parsed.origin.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolves physical Garage bucket ID for (accessKeyId, bucketNameOrAlias) via Garage Admin API.
+ * Precedence: localAliases -> globalAliases -> physical bucket id.
+ */
+export async function resolvePhysicalBucketIdCore({
+  adminBaseUrl,
+  adminToken,
+  accessKeyId,
+  bucketNameOrAlias,
+  signal,
+  timeoutMs = 5000,
+}) {
+  if (!adminToken || !accessKeyId || !bucketNameOrAlias) return null;
+  const base = (adminBaseUrl || "http://localhost:3903").replace(/\/+$/, "");
+  const effectiveSignal = signal
+    ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+    : AbortSignal.timeout(timeoutMs);
+
+  try {
+    const res = await fetch(
+      `${base}/v2/GetKeyInfo?id=${encodeURIComponent(accessKeyId)}`,
+      {
+        headers: { Authorization: `Bearer ${adminToken}` },
+        redirect: "manual",
+        signal: effectiveSignal,
+      }
+    );
+    if (!res.ok) return null;
+    const keyData = await res.json();
+    const buckets = Array.isArray(keyData?.buckets) ? keyData.buckets : [];
+
+    // 1. Local alias takes precedence for a key in Garage S3
+    let matched = buckets.find((b) => b.localAliases?.includes(bucketNameOrAlias));
+    // 2. Global alias
+    if (!matched) {
+      matched = buckets.find((b) => b.globalAliases?.includes(bucketNameOrAlias));
+    }
+    // 3. Direct physical bucket ID
+    if (!matched) {
+      matched = buckets.find((b) => b.id === bucketNameOrAlias);
+    }
+
+    if (!matched || !matched.id) return null;
+    return {
+      bucketId: String(matched.id),
+      permissions: {
+        read: Boolean(matched.permissions?.read),
+        write: Boolean(matched.permissions?.write),
+        owner: Boolean(matched.permissions?.owner),
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Computes an exclusive upper bound string for UTF-8 / COLLATE BINARY prefix range scans.
- * Every string starting with `prefix` satisfies `s >= prefix && s < upperBound`.
  */
 export function computePrefixUpperBound(prefix) {
   if (!prefix) return null;
@@ -41,7 +155,6 @@ export function computePrefixUpperBound(prefix) {
 
 /**
  * Escapes a folded search query as an FTS5 literal phrase string.
- * Prevents any FTS5 operator injection (AND, OR, NEAR, column filters, quotes).
  */
 export function escapeFts5LiteralPhrase(foldedQuery) {
   return `"${foldedQuery.replace(/"/g, '""')}"`;
@@ -80,7 +193,7 @@ export function getBucketIndexDir(scope, rootDir = getSearchIndexRootDir()) {
 function writeJsonAtomic(filePath, data) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), { encoding: "utf8", mode: 0o600 });
   fs.renameSync(tmpPath, filePath);
 }
@@ -109,14 +222,43 @@ export function readDirtyMarker(scope, rootDir = getSearchIndexRootDir()) {
   return readJsonSafe(path.join(dir, "dirty.json"));
 }
 
-export function writeDirtyMarker(scope, reason, rootDir = getSearchIndexRootDir()) {
+/**
+ * Writes dirty.json with optional cooldown/debounce to avoid rebuild storms.
+ * Admin-initiated refreshes pass `force: true` to bypass cooldown.
+ */
+export function writeDirtyMarker(scope, reason, rootDir = getSearchIndexRootDir(), options = {}) {
   const dir = getBucketIndexDir(scope, rootDir);
+  const dirtyPath = path.join(dir, "dirty.json");
+  const force = Boolean(options.force);
+  const cooldownMs = Math.max(
+    0,
+    Number(options.cooldownMs ?? Number(process.env.SEARCH_INDEX_DIRTY_COOLDOWN_SECONDS || 60) * 1000)
+  );
+
+  if (!force && cooldownMs > 0) {
+    const existing = readJsonSafe(dirtyPath);
+    if (existing?.requestedAt) {
+      const elapsed = Date.now() - Date.parse(existing.requestedAt);
+      if (Number.isFinite(elapsed) && elapsed < cooldownMs) {
+        return { ...existing, debounced: true };
+      }
+    }
+    const manifest = readJsonSafe(path.join(dir, "manifest.json"));
+    if (manifest?.scanCompletedAt) {
+      const sinceBuild = Date.now() - Date.parse(manifest.scanCompletedAt);
+      if (Number.isFinite(sinceBuild) && sinceBuild < cooldownMs) {
+        return { requestedAt: manifest.scanCompletedAt, reason: reason || "debounced", debounced: true };
+      }
+    }
+  }
+
   const payload = {
     requestedAt: new Date().toISOString(),
     reason: reason || "manual",
+    force,
   };
-  writeJsonAtomic(path.join(dir, "dirty.json"), payload);
-  return payload;
+  writeJsonAtomic(dirtyPath, payload);
+  return { ...payload, debounced: false };
 }
 
 export function clearDirtyMarker(scope, rootDir = getSearchIndexRootDir()) {
@@ -126,6 +268,50 @@ export function clearDirtyMarker(scope, rootDir = getSearchIndexRootDir()) {
     if (fs.existsSync(dirtyPath)) fs.unlinkSync(dirtyPath);
   } catch {
     // ignore cleanup error
+  }
+}
+
+/**
+ * Atomically claims dirty.json by moving it to dirty.inprogress.json before scanning.
+ * Any NEW dirty.json written during the scan remains untouched for the next build pass.
+ */
+function claimDirtyMarker(dir) {
+  const dirtyPath = path.join(dir, "dirty.json");
+  const inProgressPath = path.join(dir, "dirty.inprogress.json");
+  try {
+    if (fs.existsSync(dirtyPath)) {
+      fs.renameSync(dirtyPath, inProgressPath);
+      return true;
+    }
+  } catch {
+    // ignore race if another process moved it
+  }
+  return fs.existsSync(inProgressPath);
+}
+
+function completeClaimedDirtyMarker(dir) {
+  const inProgressPath = path.join(dir, "dirty.inprogress.json");
+  try {
+    if (fs.existsSync(inProgressPath)) fs.unlinkSync(inProgressPath);
+  } catch {
+    // ignore
+  }
+}
+
+function restoreClaimedDirtyMarker(dir) {
+  const dirtyPath = path.join(dir, "dirty.json");
+  const inProgressPath = path.join(dir, "dirty.inprogress.json");
+  try {
+    if (fs.existsSync(inProgressPath)) {
+      if (!fs.existsSync(dirtyPath)) {
+        fs.renameSync(inProgressPath, dirtyPath);
+      } else {
+        // A newer dirty.json already arrived during the failed build
+        fs.unlinkSync(inProgressPath);
+      }
+    }
+  } catch {
+    // ignore
   }
 }
 
@@ -150,6 +336,8 @@ export function isBucketConfiguredForIndex(bucketId, configPath = process.env.SE
 
 /**
  * Computes the effective index status for a physical bucket scope.
+ * - Config file enablement ALWAYS takes precedence over leftover manifest files on disk.
+ * - `stale` ALWAYS takes precedence over `refreshing` so expired indexes cannot serve queries.
  */
 export function getBucketIndexStatus(scope, options = {}) {
   const env = options.env || process.env;
@@ -177,11 +365,19 @@ export function getBucketIndexStatus(scope, options = {}) {
   const manifest = readJsonSafe(path.join(dir, "manifest.json"));
   const statusFile = readJsonSafe(path.join(dir, "status.json"));
   const dirty = Boolean(readJsonSafe(path.join(dir, "dirty.json")));
-  const configured =
-    options.configured ??
-    (Boolean(manifest) || Boolean(statusFile) || isBucketConfiguredForIndex(scope.bucketId, env.SEARCH_INDEX_CONFIG_FILE));
 
-  if (!configured && !manifest && !statusFile) {
+  // If SEARCH_INDEX_CONFIG_FILE is set (production), bucket MUST be enabled in config.
+  // Removing or disabling a bucket in config immediately disables its index even if disk files remain.
+  let configured;
+  if (options.configured !== undefined) {
+    configured = Boolean(options.configured);
+  } else if (env.SEARCH_INDEX_CONFIG_FILE) {
+    configured = isBucketConfiguredForIndex(scope.bucketId, env.SEARCH_INDEX_CONFIG_FILE);
+  } else {
+    configured = Boolean(manifest) || Boolean(statusFile);
+  }
+
+  if (!configured) {
     return {
       enabled: true,
       state: "disabled",
@@ -189,7 +385,7 @@ export function getBucketIndexStatus(scope, options = {}) {
       indexedObjects: 0,
       updatedAt: null,
       lastError: null,
-      dirty,
+      dirty: false,
       stale: false,
     };
   }
@@ -205,14 +401,17 @@ export function getBucketIndexStatus(scope, options = {}) {
   const isStale = hasValidManifest && Number.isFinite(ageSeconds) && ageSeconds > maxStaleSeconds;
 
   let state = "disabled";
-  if (statusFile?.state === "building" && !hasValidManifest) {
+  if (hasValidManifest && isStale) {
+    // Stale overrides refreshing so an expired index is never queried even if refresh is stuck
+    state = "stale";
+  } else if (statusFile?.state === "building" && !hasValidManifest) {
     state = "building";
   } else if (statusFile?.state === "refreshing" && hasValidManifest) {
     state = "refreshing";
   } else if (statusFile?.state === "failed" && !hasValidManifest) {
     state = "failed";
   } else if (hasValidManifest) {
-    state = isStale ? "stale" : "ready";
+    state = "ready";
   } else if (configured) {
     state = "building";
   }
@@ -232,9 +431,6 @@ export function getBucketIndexStatus(scope, options = {}) {
 
 /**
  * Queries a specific generation SQLite FTS5 index file in read-only mode.
- * Supports:
- * - >= 3 Unicode code points: FTS5 trigram + O(limit) rowid keyset pagination (no temp sort!)
- * - < 3 Unicode code points: bounded row-window instr() scan with continuation cursor
  */
 export function querySearchIndex(options) {
   const {
@@ -446,7 +642,6 @@ function acquireBuildLock(dir) {
     };
   } catch (err) {
     if (err && err.code === "EEXIST") {
-      // Check for stale lock (> 6 hours old or dead PID)
       try {
         const stat = fs.statSync(lockPath);
         const existing = readJsonSafe(lockPath);
@@ -473,31 +668,102 @@ function acquireBuildLock(dir) {
   }
 }
 
+/**
+ * Checks available disk space before starting an index build.
+ */
+export function checkAvailableDiskSpace(targetDir, minFreeBytes) {
+  const threshold =
+    minFreeBytes !== undefined
+      ? Number(minFreeBytes)
+      : Number(process.env.SEARCH_INDEX_MIN_FREE_BYTES ?? 512 * 1024 * 1024);
+  if (!Number.isFinite(threshold) || threshold <= 0) {
+    return { ok: true, freeBytes: null };
+  }
+  try {
+    fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+    const stats = fs.statfsSync(targetDir);
+    const freeBytes = Number(stats.bavail) * Number(stats.bsize);
+    if (Number.isFinite(freeBytes) && freeBytes < threshold) {
+      return { ok: false, freeBytes, threshold };
+    }
+    return { ok: true, freeBytes, threshold };
+  } catch {
+    // If statfsSync is unavailable on an exotic filesystem, do not block build
+    return { ok: true, freeBytes: null };
+  }
+}
+
+/**
+ * Cleans up retired generations strictly based on their `retiredAt` timestamp
+ * (the moment they stopped serving new queries), NOT the SQLite file's `mtime`.
+ */
 export function cleanupOldGenerations(scope, options = {}) {
   const rootDir = options.rootDir || getSearchIndexRootDir();
-  const retentionMs = options.retentionMs ?? 20 * 60 * 1000; // 20 minutes (> 15 min cursor TTL)
+  const retentionMs = options.retentionMs ?? 20 * 60 * 1000;
+  const nowMs = options.nowMs ?? Date.now();
   const dir = getBucketIndexDir(scope, rootDir);
   if (!fs.existsSync(dir)) return 0;
 
-  const manifest = readJsonSafe(path.join(dir, "manifest.json"));
+  const manifestPath = path.join(dir, "manifest.json");
+  const manifest = readJsonSafe(manifestPath);
   const activeGen = manifest?.activeGeneration;
+  const retiredList = Array.isArray(manifest?.retiredGenerations)
+    ? manifest.retiredGenerations
+    : [];
+  const retiredMap = new Map(
+    retiredList
+      .filter((r) => r && typeof r.generation === "string" && r.retiredAt)
+      .map((r) => [r.generation, Date.parse(r.retiredAt)])
+  );
+
   let removed = 0;
+  const keptRetired = [];
 
   for (const entry of fs.readdirSync(dir)) {
     if (!/^generation-\d+\.sqlite$/.test(entry)) continue;
     const genName = entry.replace(/\.sqlite$/, "");
     if (genName === activeGen) continue;
+
     const fullPath = path.join(dir, entry);
-    try {
-      const stat = fs.statSync(fullPath);
-      if (Date.now() - stat.mtimeMs >= retentionMs) {
-        fs.unlinkSync(fullPath);
-        removed += 1;
+    const retiredAtMs = retiredMap.get(genName);
+
+    if (retiredAtMs !== undefined && Number.isFinite(retiredAtMs)) {
+      if (nowMs - retiredAtMs >= retentionMs) {
+        try {
+          fs.unlinkSync(fullPath);
+          removed += 1;
+        } catch {
+          keptRetired.push({ generation: genName, retiredAt: new Date(retiredAtMs).toISOString() });
+        }
+      } else {
+        keptRetired.push({ generation: genName, retiredAt: new Date(retiredAtMs).toISOString() });
       }
-    } catch {
-      // ignore
+    } else {
+      // Untracked orphan generation file (e.g. legacy format before retiredAt): clean up conservatively
+      try {
+        const stat = fs.statSync(fullPath);
+        if (nowMs - stat.mtimeMs >= retentionMs) {
+          fs.unlinkSync(fullPath);
+          removed += 1;
+        }
+      } catch {
+        // ignore
+      }
     }
   }
+
+  // Persist pruned retiredGenerations list if manifest existed and changed
+  if (manifest && Array.isArray(manifest.retiredGenerations)) {
+    const prevJson = JSON.stringify(manifest.retiredGenerations);
+    const nextJson = JSON.stringify(keptRetired);
+    if (prevJson !== nextJson) {
+      writeJsonAtomic(manifestPath, {
+        ...manifest,
+        retiredGenerations: keptRetired,
+      });
+    }
+  }
+
   return removed;
 }
 
@@ -506,10 +772,11 @@ function sleep(ms) {
 }
 
 /**
- * Full-generation index builder.
- * Streams ListObjectsV2 pages with rate limiting into `build.tmp.sqlite` in 1000-row transactions,
- * builds FTS5 trigram index, and atomically publishes `generation-NNNNNN.sqlite` + `manifest.json`.
- * Never corrupts or overwrites the active generation on failure or crash.
+ * Full-generation index builder with:
+ * - Pre-build & pre-publish physical bucket identity verification hook (`verifyBucketIdentity`)
+ * - Disk space pre-check (`minFreeBytes`)
+ * - Race-free atomic `dirty.json` claiming (`dirty.inprogress.json`)
+ * - `retiredAt`-based generation retention tracking in `manifest.json`
  */
 export async function buildBucketIndexGeneration(scope, s3Client, options = {}) {
   const rootDir = options.rootDir || getSearchIndexRootDir();
@@ -523,6 +790,7 @@ export async function buildBucketIndexGeneration(scope, s3Client, options = {}) 
   const minIntervalMs = Math.floor(1000 / listRequestsPerSecond);
   const retentionMs = options.retentionMs ?? 20 * 60 * 1000;
   const signal = options.signal;
+  const verifyBucketIdentity = options.verifyBucketIdentity;
 
   const dir = getBucketIndexDir(scope, rootDir);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -548,15 +816,30 @@ export async function buildBucketIndexGeneration(scope, s3Client, options = {}) 
     });
   };
 
+  // Atomically claim any pending dirty marker BEFORE scanning so mid-build updates are never lost
+  const claimedDirty = claimDirtyMarker(dir);
+
   let db = null;
   try {
+    // 1. Verify physical bucket identity BEFORE starting build
+    if (typeof verifyBucketIdentity === "function") {
+      await verifyBucketIdentity("pre-build");
+    }
+
+    // 2. Verify sufficient free disk space before creating build.tmp.sqlite
+    const spaceCheck = checkAvailableDiskSpace(dir, options.minFreeBytes);
+    if (!spaceCheck.ok) {
+      throw new Error(
+        `Insufficient disk space for index build: ${spaceCheck.freeBytes} bytes free, require at least ${spaceCheck.threshold} bytes`
+      );
+    }
+
     updateStatus(hasPrevious ? "refreshing" : "building", {
       scanStartedAt,
       indexedObjects: 0,
       lastError: null,
     });
 
-    // Clean any leftover temp DB from an aborted prior run
     for (const suffix of ["", "-wal", "-shm", "-journal"]) {
       const p = tmpDbPath + suffix;
       if (fs.existsSync(p)) fs.unlinkSync(p);
@@ -610,13 +893,16 @@ export async function buildBucketIndexGeneration(scope, s3Client, options = {}) 
       }
 
       lastRequestAt = Date.now();
+      const pageTimeout = AbortSignal.timeout(30_000);
+      const pageSignal = signal ? AbortSignal.any([signal, pageTimeout]) : pageTimeout;
+
       const page = await s3Client.send(
         new ListObjectsV2Command({
           Bucket: s3BucketName,
           MaxKeys: 1000,
           ContinuationToken: continuationToken,
         }),
-        signal ? { abortSignal: signal } : undefined
+        { abortSignal: pageSignal }
       );
       pagesFetched += 1;
 
@@ -628,7 +914,7 @@ export async function buildBucketIndexGeneration(scope, s3Client, options = {}) 
             const key = obj.Key;
             if (!key) continue;
             const filename = extractFilenameCore(key);
-            if (filename === "") continue; // Skip directory markers
+            if (filename === "") continue;
 
             if (lastKey !== null && compareUtf8KeysCore(key, lastKey) <= 0) {
               isKeyOrderMonotonic = false;
@@ -671,7 +957,11 @@ export async function buildBucketIndexGeneration(scope, s3Client, options = {}) 
       continuationToken = page.NextContinuationToken;
     }
 
-    // Build and optimize FTS5 trigram index in one pass
+    // 3. Verify physical bucket identity AGAIN right before publishing
+    if (typeof verifyBucketIdentity === "function") {
+      await verifyBucketIdentity("pre-publish");
+    }
+
     db.exec(`
       INSERT INTO objects_fts(objects_fts) VALUES('rebuild');
       INSERT INTO objects_fts(objects_fts) VALUES('optimize');
@@ -690,6 +980,16 @@ export async function buildBucketIndexGeneration(scope, s3Client, options = {}) 
     }
 
     const scanCompletedAt = new Date().toISOString();
+    const retiredGenerations = Array.isArray(existingManifest?.retiredGenerations)
+      ? [...existingManifest.retiredGenerations]
+      : [];
+    if (hasPrevious && existingManifest.activeGeneration !== newGen) {
+      retiredGenerations.push({
+        generation: existingManifest.activeGeneration,
+        retiredAt: scanCompletedAt,
+      });
+    }
+
     const manifest = {
       activeGeneration: newGen,
       indexedObjects,
@@ -697,11 +997,14 @@ export async function buildBucketIndexGeneration(scope, s3Client, options = {}) 
       scanCompletedAt,
       schemaVersion: SCHEMA_VERSION,
       isKeyOrderMonotonic,
+      retiredGenerations,
     };
 
     // Atomic manifest publish
     writeJsonAtomic(path.join(dir, "manifest.json"), manifest);
-    clearDirtyMarker(scope, rootDir);
+    if (claimedDirty) {
+      completeClaimedDirtyMarker(dir);
+    }
     updateStatus("ready", {
       activeGeneration: newGen,
       indexedObjects,
@@ -727,6 +1030,9 @@ export async function buildBucketIndexGeneration(scope, s3Client, options = {}) 
       if (fs.existsSync(tmpDbPath)) fs.unlinkSync(tmpDbPath);
     } catch {
       // ignore
+    }
+    if (claimedDirty) {
+      restoreClaimedDirtyMarker(dir);
     }
     updateStatus(hasPrevious ? "ready" : "failed", {
       lastError: err?.message || String(err),

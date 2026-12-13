@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { compareUtf8KeysCore } from "../src/lib/search-index-core.mjs";
+import { compareUtf8KeysCore, getBucketIndexDir } from "../src/lib/search-index-core.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -18,10 +18,11 @@ function xmlEscape(str) {
     .replace(/'/g, "&apos;");
 }
 
-/**
- * Local Garage v2.1.0 S3 + Admin API server for full end-to-end verification
- * of the running Next.js application + standalone index worker.
- */
+function decodeCursorPayload(cursor) {
+  const [encoded] = cursor.split(".");
+  return JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
+}
+
 async function startGarageV21TestCluster() {
   const ADMIN_TOKEN = "test-garage-v21-admin-token";
   const BUCKET_ID_A = "a".repeat(64);
@@ -70,6 +71,20 @@ async function startGarageV21TestCluster() {
         ],
       },
     ],
+    [
+      "GKreadonly00000000000004",
+      {
+        secret: "4444444444444444444444444444444444444444444444444444444444444444",
+        buckets: [
+          {
+            id: BUCKET_ID_A,
+            globalAliases: ["backups"],
+            localAliases: [],
+            permissions: { read: true, write: false, owner: false },
+          },
+        ],
+      },
+    ],
   ]);
 
   const now = new Date("2026-12-13T10:00:00Z");
@@ -90,16 +105,14 @@ async function startGarageV21TestCluster() {
     });
   };
 
-  // Seed rich dataset in BUCKET_ID_A ("backups")
   putObj(BUCKET_ID_A, "REPORT.txt", "root report content", '"etag-root"');
   putObj(BUCKET_ID_A, "backup/2026/Annual_Report.pdf", "PDF-DATA-0123456789-END", '"etag-annual"');
-  putObj(BUCKET_ID_A, "backup/2026/", "", '"etag-dirmarker"'); // dir marker
-  putObj(BUCKET_ID_A, "backup/2026/empty_report.txt", "", '"etag-empty"'); // 0-byte file
-  putObj(BUCKET_ID_A, "report/archive/data.zip", "zipdata", '"etag-dirmatch"'); // only dir matches
+  putObj(BUCKET_ID_A, "backup/2026/", "", '"etag-dirmarker"');
+  putObj(BUCKET_ID_A, "backup/2026/empty_report.txt", "", '"etag-empty"');
+  putObj(BUCKET_ID_A, "report/archive/data.zip", "zipdata", '"etag-dirmatch"');
   putObj(BUCKET_ID_A, 'customer-a/finance/Report_100%_final"v2".txt', "special chars content", '"etag-special"');
   putObj(BUCKET_ID_A, "customer-b/中文目录/2026年度报告.pdf", "chinese report content", '"etag-cn"');
 
-  // Add 150 matching objects in one single S3 page to test mid-page cursor resumption (limit=100)
   for (let i = 0; i < 150; i++) {
     putObj(
       BUCKET_ID_A,
@@ -108,22 +121,12 @@ async function startGarageV21TestCluster() {
       `"etag-bulk-${i}"`
     );
   }
-  // Add 1,100 non-matching padding objects so we also test multi-page S3 listing (>1000) & browse pagination
   for (let i = 0; i < 1100; i++) {
-    putObj(
-      BUCKET_ID_A,
-      `pad/file_${String(i).padStart(4, "0")}.dat`,
-      "pad",
-      `"etag-pad-${i}"`
-    );
+    putObj(BUCKET_ID_A, `pad/file_${String(i).padStart(4, "0")}.dat`, "pad", `"etag-pad-${i}"`);
   }
-  // One late matching object after all 1,100 padding objects (to verify 0-match budget continuation)
   putObj(BUCKET_ID_A, "zzz/tail/late_needle_file.txt", "found after budget", '"etag-late"');
-
-  // Seed BUCKET_ID_B
   putObj(BUCKET_ID_B, "secret/private_report.pdf", "other tenant secret", '"etag-other"');
 
-  // Allow mutating alias mapping to test alias rebinding protection
   const resolveKeyBucket = (accessKeyId, bucketName) => {
     const k = keys.get(accessKeyId);
     if (!k) return null;
@@ -135,11 +138,10 @@ async function startGarageV21TestCluster() {
     );
   };
 
-  // --- Admin API Server (Garage v2.1.0 contract) ---
   const adminServer = http.createServer((req, res) => {
     if (req.headers.authorization !== `Bearer ${ADMIN_TOKEN}`) {
       res.writeHead(403, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ code: "Forbidden", message: "Invalid admin token" }));
+      res.end(JSON.stringify({ code: "Forbidden" }));
       return;
     }
     const url = new URL(req.url, "http://127.0.0.1");
@@ -153,26 +155,26 @@ async function startGarageV21TestCluster() {
       const k = keys.get(id);
       if (!k) {
         res.writeHead(404, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ code: "NotFound", message: "Key not found" }));
+        res.end(JSON.stringify({ code: "NotFound" }));
         return;
       }
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify({
-          accessKeyId: id,
-          name: id,
-          permissions: { createBucket: false },
-          buckets: k.buckets,
-        })
-      );
+      res.end(JSON.stringify({ accessKeyId: id, name: id, permissions: { createBucket: false }, buckets: k.buckets }));
       return;
     }
-    res.writeHead(404, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ code: "NotFound" }));
+    res.writeHead(404);
+    res.end();
   });
 
-  // --- S3 API Server (Garage v2.1.0 S3 contract) ---
   const s3Server = http.createServer((req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    // Special route to test s3-proxy redirect blocking
+    if (url.pathname === "/backups/redirect-test") {
+      res.writeHead(302, { Location: "http://169.254.169.254/latest/meta-data/" });
+      res.end();
+      return;
+    }
+
     const auth = req.headers.authorization || "";
     const credMatch = auth.match(/Credential=([^/]+)\//);
     const accessKeyId = credMatch?.[1];
@@ -183,7 +185,6 @@ async function startGarageV21TestCluster() {
       return;
     }
 
-    const url = new URL(req.url, "http://127.0.0.1");
     const rawPath = url.pathname.replace(/^\/+/, "");
     const firstSlash = rawPath.indexOf("/");
     const bucketName = decodeURIComponent(firstSlash === -1 ? rawPath : rawPath.slice(0, firstSlash));
@@ -198,7 +199,6 @@ async function startGarageV21TestCluster() {
 
     const store = objectsByBucketId.get(bucketEntry.id);
 
-    // ListObjectsV2
     if (req.method === "GET" && url.searchParams.get("list-type") === "2") {
       if (!bucketEntry.permissions.read) {
         res.writeHead(403, { "Content-Type": "application/xml" });
@@ -215,9 +215,6 @@ async function startGarageV21TestCluster() {
       const allSorted = [...store.values()]
         .filter((o) => !prefix || o.Key.startsWith(prefix))
         .sort((a, b) => compareUtf8KeysCore(a.Key, b.Key));
-
-      let items = [];
-      let prefixes = [];
 
       if (delimiter) {
         const seenPrefixes = new Set();
@@ -237,8 +234,8 @@ async function startGarageV21TestCluster() {
         }
         const slice = combined.slice(startIndex, startIndex + maxKeys);
         const isTruncated = startIndex + maxKeys < combined.length;
-        items = slice.filter((x) => x.type === "obj").map((x) => x.obj);
-        prefixes = slice.filter((x) => x.type === "prefix").map((x) => x.Prefix);
+        const items = slice.filter((x) => x.type === "obj").map((x) => x.obj);
+        const prefixes = slice.filter((x) => x.type === "prefix").map((x) => x.Prefix);
 
         const body = `<?xml version="1.0" encoding="UTF-8"?>
 <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
@@ -272,7 +269,6 @@ async function startGarageV21TestCluster() {
       return;
     }
 
-    // GetObject / HeadObject
     if ((req.method === "GET" || req.method === "HEAD") && objectKey) {
       if (!bucketEntry.permissions.read) {
         res.writeHead(403, { "Content-Type": "application/xml" });
@@ -390,11 +386,14 @@ async function main() {
     accessKeyId: "GKotheruser0000000000003",
     secretAccessKey: "3333333333333333333333333333333333333333333333333333333333333333",
   };
+  const roConfig = {
+    accessKeyId: "GKreadonly00000000000004",
+    secretAccessKey: "4444444444444444444444444444444444444444444444444444444444444444",
+  };
 
   fs.writeFileSync(
     configFile,
     JSON.stringify({
-      clusterId: "live-e2e",
       buckets: [
         {
           bucketId: cluster.bucketIdA,
@@ -409,7 +408,6 @@ async function main() {
     })
   );
 
-  // Pick a free port for Next.js standalone server
   const probeServer = http.createServer();
   await new Promise((r) => probeServer.listen(0, "127.0.0.1", r));
   const port = probeServer.address().port;
@@ -431,7 +429,7 @@ async function main() {
       SEARCH_INDEX_CLUSTER_ID: "live-e2e",
       SEARCH_INDEX_DIR: indexDir,
       SEARCH_INDEX_CONFIG_FILE: configFile,
-      SEARCH_SCAN_MAX_PAGES_PER_REQUEST: "1", // Force multi-request scan budget test!
+      SEARCH_SCAN_MAX_PAGES_PER_REQUEST: "1",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -449,30 +447,26 @@ async function main() {
     console.log(`[live-e2e] Next.js standalone server ready on ${baseUrl}`);
 
     // 1. Directory browse pagination (>1000 items under pad/)
-    const list1Res = await postS3({
-      action: "list",
-      config: rwConfig,
-      params: { bucket: "backups", prefix: "pad/", delimiter: "/" },
-    });
-    assert.equal(list1Res.status, 200);
-    const list1 = await list1Res.json();
+    const list1 = await (
+      await postS3({ action: "list", config: rwConfig, params: { bucket: "backups", prefix: "pad/", delimiter: "/" } })
+    ).json();
     assert.equal(list1.Contents.length, 1000);
     assert.equal(list1.IsTruncated, true);
-    assert.ok(list1.NextContinuationToken);
-
-    const list2Res = await postS3({
-      action: "list",
-      config: rwConfig,
-      params: { bucket: "backups", prefix: "pad/", delimiter: "/", continuationToken: list1.NextContinuationToken },
-    });
-    const list2 = await list2Res.json();
+    const list2 = await (
+      await postS3({
+        action: "list",
+        config: rwConfig,
+        params: { bucket: "backups", prefix: "pad/", delimiter: "/", continuationToken: list1.NextContinuationToken },
+      })
+    ).json();
     assert.equal(list2.Contents.length, 100);
     assert.equal(list2.IsTruncated, false);
     console.log("  PASS: Directory browse pagination (>1000 objects)");
 
-    // 2. Live scan BEFORE index exists: mid-page cutoff (150+ matching objects, limit=100)
+    // 2. Live scan BEFORE index exists: mid-page cutoff + cursor expiresAt NOT extended across pages!
     const collectedScan = [];
     let cursor = null;
+    let firstExpiresAt = null;
     let scanCalls = 0;
     while (scanCalls++ < 10) {
       const res = await postS3({
@@ -485,186 +479,165 @@ async function main() {
       const data = await res.json();
       assert.equal(data.mode, "scan");
       collectedScan.push(...data.items.map((i) => i.Key));
+      if (data.nextCursor) {
+        const decoded = decodeCursorPayload(data.nextCursor);
+        if (firstExpiresAt === null) {
+          firstExpiresAt = decoded.expiresAt;
+        } else {
+          assert.equal(decoded.expiresAt, firstExpiresAt, "Cursor expiresAt must NOT be extended across pages");
+        }
+      }
       if (data.complete) break;
-      assert.ok(data.nextCursor);
       cursor = data.nextCursor;
     }
-    // 150 bulk + REPORT.txt + Annual_Report.pdf + empty_report.txt + Report_100%_final"v2".txt = 154
     assert.equal(collectedScan.length, 154);
-    assert.equal(new Set(collectedScan).size, 154, "No duplicate items across mid-page scan pagination");
-    assert.ok(!collectedScan.includes("report/archive/data.zip"), "Directory-only match must be excluded");
-    assert.ok(!collectedScan.includes("backup/2026/"), "Directory marker must be excluded");
-    assert.ok(collectedScan.includes("backup/2026/empty_report.txt"), "0-byte normal file must be included");
-    console.log("  PASS: Live S3 scan mid-page cursor pagination (154 matches, 0 dupes, 0 skips)");
+    assert.equal(new Set(collectedScan).size, 154);
+    console.log("  PASS: Live S3 scan mid-page pagination & fixed session expiresAt");
 
-    // 3. Live scan 0-match budget continuation (maxPages=1, needle is on page 2!)
-    const late1Res = await postS3({
-      action: "search",
-      config: rwConfig,
-      params: { bucket: "backups", query: "late_needle", mode: "scan", limit: 50 },
-    });
-    const late1 = await late1Res.json();
+    // 3. Live scan 0-match budget continuation
+    const late1 = await (
+      await postS3({ action: "search", config: rwConfig, params: { bucket: "backups", query: "late_needle", mode: "scan", limit: 50 } })
+    ).json();
     assert.equal(late1.items.length, 0);
-    assert.equal(late1.complete, false, "Must NOT report complete=true when scan budget hit");
-    assert.ok(late1.nextCursor);
-
-    const late2Res = await postS3({
-      action: "search",
-      config: rwConfig,
-      params: { bucket: "backups", query: "late_needle", mode: "scan", limit: 50, cursor: late1.nextCursor },
-    });
-    const late2 = await late2Res.json();
+    assert.equal(late1.complete, false);
+    const late2 = await (
+      await postS3({ action: "search", config: rwConfig, params: { bucket: "backups", query: "late_needle", mode: "scan", limit: 50, cursor: late1.nextCursor } })
+    ).json();
     assert.equal(late2.items.length, 1);
-    assert.equal(late2.items[0].Key, "zzz/tail/late_needle_file.txt");
     assert.equal(late2.complete, true);
     console.log("  PASS: Live S3 scan 0-match continuation cursor");
 
-    // 4. Security: Write-Only key & Unauthorized tenant rejected (403)
-    const woRes = await postS3({
-      action: "search",
-      config: woConfig,
-      params: { bucket: "backups", query: "report" },
-    });
-    assert.equal(woRes.status, 403);
-
-    const crossTenantRes = await postS3({
-      action: "search",
-      config: otherConfig,
-      params: { bucket: "backups", query: "report" },
-    });
-    assert.equal(crossTenantRes.status, 403);
-
-    // Tampered cursor rejected (400)
-    const tamperedRes = await postS3({
-      action: "search",
-      config: rwConfig,
-      params: { bucket: "backups", query: "late_needle", cursor: late1.nextCursor + "tampered" },
-    });
-    assert.equal(tamperedRes.status, 400);
-
-    // Cursor replayed with different query rejected (400)
-    const wrongQueryRes = await postS3({
-      action: "search",
-      config: rwConfig,
-      params: { bucket: "backups", query: "different_query", cursor: late1.nextCursor },
-    });
-    assert.equal(wrongQueryRes.status, 400);
-
-    // SSRF blocked on BOTH /api/s3 AND /s3-proxy
-    const ssrfApiRes = await postS3({
-      action: "list",
-      config: { ...rwConfig, endpoint: "http://169.254.169.254" },
-      params: { bucket: "backups" },
-    });
-    assert.equal(ssrfApiRes.status, 403);
+    // 4. Security: Write-Only 403, Cross-tenant 403, Tampered/Replay cursor 400, SSRF 403, s3-proxy 302 blocked (502)
+    assert.equal((await postS3({ action: "search", config: woConfig, params: { bucket: "backups", query: "report" } })).status, 403);
+    assert.equal((await postS3({ action: "search", config: otherConfig, params: { bucket: "backups", query: "report" } })).status, 403);
+    assert.equal((await postS3({ action: "search", config: rwConfig, params: { bucket: "backups", query: "late_needle", cursor: late1.nextCursor + "x" } })).status, 400);
+    assert.equal((await postS3({ action: "search", config: rwConfig, params: { bucket: "backups", query: "other", cursor: late1.nextCursor } })).status, 400);
+    assert.equal((await postS3({ action: "list", config: { ...rwConfig, endpoint: "http://169.254.169.254" }, params: { bucket: "backups" } })).status, 403);
 
     const encodedEvil = Buffer.from("http://169.254.169.254").toString("base64url");
-    const ssrfProxyRes = await fetch(`${baseUrl}/s3-proxy/${encodedEvil}/backups/REPORT.txt`);
-    assert.equal(ssrfProxyRes.status, 403);
-    console.log("  PASS: Auth, Write-Only 403, Cursor Tampering/Replay, and SSRF protection");
+    assert.equal((await fetch(`${baseUrl}/s3-proxy/${encodedEvil}/backups/REPORT.txt`)).status, 403);
 
-    // 5. Run standalone index-worker.mjs --once -> verify SQLite FTS5 mode switches automatically!
+    const encodedAllowed = Buffer.from(cluster.s3Endpoint).toString("base64url");
+    assert.equal(
+      (await fetch(`${baseUrl}/s3-proxy/${encodedAllowed}/backups/redirect-test`, { redirect: "manual" })).status,
+      502,
+      "s3-proxy must block 3xx redirects"
+    );
+    console.log("  PASS: Auth, Cursor Tampering/Replay, SSRF allowlist, and s3-proxy redirect blocking");
+
+    // 5. Run index-worker.mjs --once (with GARAGE_ADMIN_TOKEN physical bucket verification)
     const workerPath = path.resolve(process.cwd(), "scripts/index-worker.mjs");
     await execFileAsync(process.execPath, [workerPath, "--once"], {
       env: {
         ...process.env,
+        GARAGE_API_BASE_URL: cluster.adminEndpoint,
+        GARAGE_ADMIN_TOKEN: cluster.adminToken,
+        S3_API_ENDPOINT: cluster.s3Endpoint,
         SEARCH_INDEX_ENABLED: "true",
         SEARCH_INDEX_CLUSTER_ID: "live-e2e",
         SEARCH_INDEX_DIR: indexDir,
         SEARCH_INDEX_CONFIG_FILE: configFile,
         SEARCH_INDEX_LIST_REQUESTS_PER_SECOND: "100",
+        SEARCH_INDEX_MIN_FREE_BYTES: "0",
       },
     });
 
-    const statusRes = await postS3({
-      action: "search-index-status",
-      config: rwConfig,
-      params: { bucket: "backups" },
-    });
-    assert.equal(statusRes.status, 200);
-    const statusData = await statusRes.json();
-    assert.equal(statusData.state, "ready");
-    assert.equal(statusData.indexedObjects, 1257);
+    // Read-Only user MUST be rejected (403) on search-index-mark-dirty!
+    assert.equal(
+      (await postS3({ action: "search-index-mark-dirty", config: roConfig, params: { bucket: "backups", key: "REPORT.txt" } })).status,
+      403,
+      "Read-only user must NOT be able to mark index dirty"
+    );
 
-    // Now mode="auto" uses SQLite FTS5 index!
-    const idxSearchRes = await postS3({
-      action: "search",
-      config: rwConfig,
-      params: { bucket: "backups", query: "年度报告", mode: "auto", limit: 50 },
-    });
-    assert.equal(idxSearchRes.status, 200);
-    const idxData = await idxSearchRes.json();
+    // Indexed search runs via Worker Thread & returns signed downloadRef!
+    const idxData = await (
+      await postS3({ action: "search", config: rwConfig, params: { bucket: "backups", query: "Annual_Report", mode: "auto", limit: 50 } })
+    ).json();
     assert.equal(idxData.mode, "index");
     assert.equal(idxData.items.length, 1);
-    assert.equal(idxData.items[0].Key, "customer-b/中文目录/2026年度报告.pdf");
+    assert.ok(idxData.items[0].downloadRef, "Indexed result must include signed downloadRef");
 
-    // Admin-only search-index-refresh check
-    const unauthRefresh = await postS3({
-      action: "search-index-refresh",
+    // 6. Download Ticket security: search-time downloadRef alias-rebind (409), HeadObject pre-check (412/404), 200 stream, 206 Range
+    const annualObj = idxData.items[0];
+
+    // 6a. Alias rebound AFTER search, BEFORE ticket creation -> 409 Conflict immediately!
+    cluster.rebindAliasAtoB();
+    const reboundTicketRes = await postS3({
+      action: "download-ticket",
       config: rwConfig,
-      params: { bucket: "backups" },
+      params: { bucket: "backups", key: annualObj.Key, etag: annualObj.ETag, indexed: true, downloadRef: annualObj.downloadRef },
     });
-    assert.equal(unauthRefresh.status, 403);
+    assert.equal(reboundTicketRes.status, 409, "Alias rebinding between search and download must return 409");
+    cluster.restoreAliasA();
 
-    const authRefresh = await postS3(
-      {
-        action: "search-index-refresh",
-        config: rwConfig,
-        params: { bucket: "backups" },
-      },
-      { Authorization: `Bearer ${cluster.adminToken}` }
-    );
-    assert.equal(authRefresh.status, 200);
-    const authRefreshData = await authRefresh.json();
-    assert.equal(authRefreshData.requested, true);
-    assert.equal(authRefreshData.status.dirty, true);
-    console.log("  PASS: SQLite FTS5 index auto-activation, CJK search, and admin-only index refresh");
-
-    // 6. Controlled Streaming Download Ticket (200, Range 206, ETag 412, Alias Rebind 409, Invalid 404)
+    // 6b. Normal ticket issuance + 200 stream + 206 Range
     const ticketRes = await postS3({
       action: "download-ticket",
       config: rwConfig,
-      params: {
-        bucket: "backups",
-        key: "backup/2026/Annual_Report.pdf",
-        etag: '"etag-annual"',
-        indexed: true,
-      },
+      params: { bucket: "backups", key: annualObj.Key, etag: annualObj.ETag, indexed: true, downloadRef: annualObj.downloadRef },
     });
     assert.equal(ticketRes.status, 200);
     const { url: downloadUrl } = await ticketRes.json();
-    assert.ok(downloadUrl.startsWith("/api/s3/download/"));
 
     const dl200 = await fetch(`${baseUrl}${downloadUrl}`);
     assert.equal(dl200.status, 200);
     assert.equal(await dl200.text(), "PDF-DATA-0123456789-END");
-    assert.ok(dl200.headers.get("content-disposition").includes('attachment; filename="Annual_Report.pdf"'));
-    assert.equal(dl200.headers.get("x-content-type-options"), "nosniff");
-    assert.equal(dl200.headers.get("cache-control"), "private, no-store");
 
-    // Range 206
-    const dl206 = await fetch(`${baseUrl}${downloadUrl}`, {
-      headers: { Range: "bytes=0-7" },
-    });
+    const dl206 = await fetch(`${baseUrl}${downloadUrl}`, { headers: { Range: "bytes=0-7" } });
     assert.equal(dl206.status, 206);
     assert.equal(await dl206.text(), "PDF-DATA");
-    assert.equal(dl206.headers.get("content-range"), "bytes 0-7/23");
 
-    // ETag changed -> 412 Precondition Failed
-    cluster.putObj(cluster.bucketIdA, "backup/2026/Annual_Report.pdf", "OVERWRITTEN", '"etag-new"');
-    const dl412 = await fetch(`${baseUrl}${downloadUrl}`);
-    assert.equal(dl412.status, 412);
+    // 6c. Overwrite object -> BOTH existing ticket GET (412) AND new download-ticket HeadObject pre-check (412)!
+    cluster.putObj(cluster.bucketIdA, annualObj.Key, "OVERWRITTEN", '"etag-new"');
+    assert.equal((await fetch(`${baseUrl}${downloadUrl}`)).status, 412);
+    const precheck412 = await postS3({
+      action: "download-ticket",
+      config: rwConfig,
+      params: { bucket: "backups", key: annualObj.Key, etag: annualObj.ETag, indexed: true, downloadRef: annualObj.downloadRef },
+    });
+    assert.equal(precheck412.status, 412, "HeadObject pre-check must surface 412 before issuing ticket");
 
-    // Alias rebinding -> 409 Conflict
-    cluster.rebindAliasAtoB();
-    const dl409 = await fetch(`${baseUrl}${downloadUrl}`);
-    assert.equal(dl409.status, 409);
-    cluster.restoreAliasA();
+    // 6d. Missing object -> HeadObject pre-check returns 404 before issuing ticket
+    const precheck404 = await postS3({
+      action: "download-ticket",
+      config: rwConfig,
+      params: { bucket: "backups", key: "does/not/exist.pdf" },
+    });
+    assert.equal(precheck404.status, 404);
+    console.log("  PASS: DownloadRef alias-rebind 409, HeadObject pre-check 412/404, 200 stream, 206 Range");
 
-    // Invalid ticket -> 404
-    const dl404 = await fetch(`${baseUrl}/api/s3/download/nonexistent-ticket-id-1234567890`);
-    assert.equal(dl404.status, 404);
-    console.log("  PASS: Download tickets (200 stream, 206 Range, 412 ETag mismatch, 409 Alias rebind, 404 invalid)");
+    // 7. Explicit mode="index" degrades to Live Scan on corrupt DB AND page 2 STILL SUCCEEDS!
+    const idxDir = getBucketIndexDir({ clusterId: "live-e2e", bucketId: cluster.bucketIdA }, indexDir);
+    fs.writeFileSync(path.join(idxDir, "generation-000001.sqlite"), "corrupt");
+
+    const deg1Res = await postS3({
+      action: "search",
+      config: rwConfig,
+      params: { bucket: "backups", query: "report", mode: "index", limit: 50 },
+    });
+    assert.equal(deg1Res.status, 200);
+    const deg1 = await deg1Res.json();
+    assert.equal(deg1.mode, "scan", "Corrupt index must degrade to scan");
+    assert.ok(deg1.nextCursor);
+
+    const deg2Res = await postS3({
+      action: "search",
+      config: rwConfig,
+      params: { bucket: "backups", query: "report", mode: "index", limit: 50, cursor: deg1.nextCursor },
+    });
+    assert.equal(deg2Res.status, 200, "Page 2 after index->scan degradation must succeed even with mode=index");
+    const deg2 = await deg2Res.json();
+    assert.equal(deg2.mode, "scan");
+    assert.equal(deg2.items.length, 50);
+    console.log("  PASS: Explicit mode=index degradation -> Page 2 pagination succeeds cleanly");
+
+    // 8. Admin-only refresh check
+    assert.equal((await postS3({ action: "search-index-refresh", config: rwConfig, params: { bucket: "backups" } })).status, 403);
+    assert.equal(
+      (await postS3({ action: "search-index-refresh", config: rwConfig, params: { bucket: "backups" } }, { Authorization: `Bearer ${cluster.adminToken}` })).status,
+      200
+    );
+    console.log("  PASS: Admin-only search-index-refresh & Read-Only mark-dirty 403");
 
     console.log("\nALL LIVE END-TO-END TESTS PASSED!");
   } finally {

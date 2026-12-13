@@ -15,6 +15,7 @@ import {
   getBucketIndexStatus,
   querySearchIndex,
   readBucketManifest,
+  readDirtyMarker,
   writeDirtyMarker,
 } from "../src/lib/search-index-core.mjs";
 
@@ -22,11 +23,7 @@ function makeTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "garage-webui-idx-test-"));
 }
 
-/**
- * Creates a minimal AWS SDK v3 S3Client-compatible mock that serves ListObjectsV2 pages.
- */
 function createMockS3Client(objects, options = {}) {
-  // S3 returns keys sorted by UTF-8 byte order
   const sorted = [...objects].sort((a, b) => compareUtf8KeysCore(a.Key, b.Key));
   const pageSize = options.pageSize || 1000;
   let calls = 0;
@@ -37,6 +34,9 @@ function createMockS3Client(objects, options = {}) {
     },
     async send(cmd) {
       calls += 1;
+      if (options.onCall) {
+        await options.onCall(calls);
+      }
       if (options.failOnCall && calls === options.failOnCall) {
         throw new Error("Simulated S3 outage");
       }
@@ -59,17 +59,14 @@ function createMockS3Client(objects, options = {}) {
 }
 
 test("folding, filename extraction, prefix upper bound, and FTS5 escaping", () => {
-  // NFC normalization + lowercase
   const nfd = "cafe\u0301_Report.PDF";
   const nfc = "caf\u00e9_report.pdf";
   assert.equal(foldNameCore(nfd), nfc);
 
-  // Filename extraction & directory marker exclusion
   assert.equal(extractFilenameCore("root.txt"), "root.txt");
   assert.equal(extractFilenameCore("a/b/c/Annual_Report.pdf"), "Annual_Report.pdf");
   assert.equal(extractFilenameCore("a/b/folder/"), "");
 
-  // Prefix upper bound
   const ub = computePrefixUpperBound("org-a/");
   assert.ok(ub);
   assert.ok(compareUtf8KeysCore("org-a/file.txt", "org-a/") >= 0);
@@ -81,7 +78,6 @@ test("folding, filename extraction, prefix upper bound, and FTS5 escaping", () =
   assert.ok(compareUtf8KeysCore("备份/年度报告.pdf", "备份/") >= 0);
   assert.ok(compareUtf8KeysCore("备份/年度报告.pdf", ubCjk) < 0);
 
-  // FTS5 phrase escaping neutralizes quotes & operators
   assert.equal(escapeFts5LiteralPhrase('foo"bar OR *'), '"foo""bar OR *"');
 });
 
@@ -94,10 +90,10 @@ test("SQLite FTS5 index build, search correctness, special chars, CJK, prefix, a
     const dataset = [
       { Key: "REPORT.txt", Size: 100, LastModified: now, ETag: '"e1"' },
       { Key: "backup/2026/Annual_Report.pdf", Size: 2048, LastModified: now, ETag: '"e2"' },
-      { Key: "backup/2026/", Size: 0, LastModified: now, ETag: '"dir"' }, // directory marker -> must be ignored
-      { Key: "backup/2026/zero_report.bin", Size: 0, LastModified: now, ETag: '"e3"' }, // 0-byte normal file -> must match
-      { Key: "report/archive/data.zip", Size: 5000, LastModified: now, ETag: '"e4"' }, // dir matches, filename does not -> must NOT match
-      { Key: "customer-a/finance/Report_100%_final\"v2\".xlsx", Size: 4096, LastModified: now, ETag: '"e5"' },
+      { Key: "backup/2026/", Size: 0, LastModified: now, ETag: '"dir"' },
+      { Key: "backup/2026/zero_report.bin", Size: 0, LastModified: now, ETag: '"e3"' },
+      { Key: "report/archive/data.zip", Size: 5000, LastModified: now, ETag: '"e4"' },
+      { Key: 'customer-a/finance/Report_100%_final"v2".xlsx', Size: 4096, LastModified: now, ETag: '"e5"' },
       { Key: "customer-b/中文目录/2026年度报告.pdf", Size: 8192, LastModified: now, ETag: '"e6"' },
       { Key: "customer-b/中文目录/简报.txt", Size: 512, LastModified: now, ETag: '"e7"' },
       { Key: "customer-a/dup/same_report.txt", Size: 10, LastModified: now, ETag: '"e8"' },
@@ -109,19 +105,18 @@ test("SQLite FTS5 index build, search correctness, special chars, CJK, prefix, a
       bucketName: "backups",
       rootDir,
       listRequestsPerSecond: 1000,
+      minFreeBytes: 0,
     });
 
     assert.equal(buildRes.skipped, false);
-    // 10 entries minus 1 directory marker = 9 indexed objects
     assert.equal(buildRes.manifest.indexedObjects, 9);
     assert.equal(buildRes.manifest.activeGeneration, "generation-000001");
     assert.equal(buildRes.manifest.isKeyOrderMonotonic, true);
 
-    const status = getBucketIndexStatus(scope, { rootDir, enabled: true });
+    const status = getBucketIndexStatus(scope, { rootDir, enabled: true, configured: true });
     assert.equal(status.state, "ready");
     assert.equal(status.indexedObjects, 9);
 
-    // 1. Recursive case-insensitive search for "report" (must NOT return report/archive/data.zip)
     const r1 = querySearchIndex({ scope, query: "RePoRt", limit: 100, rootDir });
     assert.equal(r1.ok, true);
     assert.equal(r1.complete, true);
@@ -135,7 +130,6 @@ test("SQLite FTS5 index build, search correctness, special chars, CJK, prefix, a
     assert.ok(!keys1.includes("report/archive/data.zip"));
     assert.equal(keys1.length, 6);
 
-    // 2. Special characters literal match: %, _, "
     const rSpecial = querySearchIndex({ scope, query: '100%_final"v2"', limit: 100, rootDir });
     assert.equal(rSpecial.ok, true);
     assert.deepEqual(
@@ -143,17 +137,14 @@ test("SQLite FTS5 index build, search correctness, special chars, CJK, prefix, a
       ['customer-a/finance/Report_100%_final"v2".xlsx']
     );
 
-    // 3. CJK >= 3 code points (FTS5 trigram)
     const rCjk3 = querySearchIndex({ scope, query: "年度报", limit: 100, rootDir });
     assert.equal(rCjk3.ok, true);
     assert.deepEqual(rCjk3.items.map((i) => i.Key), ["customer-b/中文目录/2026年度报告.pdf"]);
 
-    // 4. CJK < 3 code points (2 chars -> bounded instr fallback)
     const rCjk2 = querySearchIndex({ scope, query: "报告", limit: 100, rootDir });
     assert.equal(rCjk2.ok, true);
     assert.deepEqual(rCjk2.items.map((i) => i.Key), ["customer-b/中文目录/2026年度报告.pdf"]);
 
-    // 5. Prefix restriction
     const rPrefix = querySearchIndex({ scope, query: "report", prefix: "customer-a/", limit: 100, rootDir });
     assert.equal(rPrefix.ok, true);
     assert.deepEqual(rPrefix.items.map((i) => i.Key), [
@@ -161,7 +152,6 @@ test("SQLite FTS5 index build, search correctness, special chars, CJK, prefix, a
       'customer-a/finance/Report_100%_final"v2".xlsx',
     ]);
 
-    // 6. Keyset pagination (limit = 2) across all 6 matches -> no duplicates, no skips
     const collected = [];
     let lastId = 0;
     let guard = 0;
@@ -179,91 +169,129 @@ test("SQLite FTS5 index build, search correctness, special chars, CJK, prefix, a
   }
 });
 
-test("Index consistency: failed refresh keeps old generation, pagination stays pinned to generation, corrupt DB degrades cleanly", async () => {
+test("Lifecycle hardening: retiredAt cleanup (ignores old mtime), mid-build dirty race, pre-publish verification, stale > refreshing, config-first disable, disk space check", async () => {
   const rootDir = makeTempDir();
+  const configFile = path.join(rootDir, "search-index.json");
   try {
     const scope = { clusterId: "c1", bucketId: "a".repeat(64) };
     const now = new Date();
-    const initialObjects = Array.from({ length: 15 }, (_, i) => ({
+    const objects = Array.from({ length: 12 }, (_, i) => ({
       Key: `dir-${i % 3}/item_${String(i).padStart(3, "0")}_report.pdf`,
       Size: 123,
       LastModified: now,
       ETag: `"etag-${i}"`,
     }));
 
-    // Build generation-000001
-    const c1 = createMockS3Client(initialObjects);
-    await buildBucketIndexGeneration(scope, c1, {
+    // 1. Build generation-000001
+    await buildBucketIndexGeneration(scope, createMockS3Client(objects), {
       bucketName: "backups",
       rootDir,
       listRequestsPerSecond: 1000,
+      minFreeBytes: 0,
     });
 
-    // Simulate failed refresh (S3 dies on page 2)
-    const failingClient = createMockS3Client(initialObjects, { pageSize: 5, failOnCall: 2 });
-    await assert.rejects(
-      () =>
-        buildBucketIndexGeneration(scope, failingClient, {
-          bucketName: "backups",
-          rootDir,
-          listRequestsPerSecond: 1000,
-        }),
-      /Simulated S3 outage/
-    );
+    // Backdate generation-000001.sqlite mtime by 2 hours (simulating 1-hour refresh interval)
+    const dir = getBucketIndexDir(scope, rootDir);
+    const gen1Path = path.join(dir, "generation-000001.sqlite");
+    const twoHoursAgo = new Date(Date.now() - 2 * 3600 * 1000);
+    fs.utimesSync(gen1Path, twoHoursAgo, twoHoursAgo);
 
-    // Old generation-000001 MUST still be active and queryable!
-    const statusAfterFail = getBucketIndexStatus(scope, { rootDir, enabled: true });
-    assert.equal(statusAfterFail.state, "ready");
-    assert.equal(statusAfterFail.activeGeneration, "generation-000001");
+    // 2. Write dirty marker before build, AND write a NEW dirty marker mid-build (race condition test!)
+    writeDirtyMarker(scope, "initial-dirty", rootDir, { force: true });
+    let injectedMidBuildDirty = false;
+    const midBuildClient = createMockS3Client(objects, {
+      pageSize: 4,
+      onCall: (callNum) => {
+        if (callNum === 2 && !injectedMidBuildDirty) {
+          injectedMidBuildDirty = true;
+          writeDirtyMarker(scope, "mid-build-upload", rootDir, { force: true });
+        }
+      },
+    });
 
-    const page1Gen1 = querySearchIndex({ scope, query: "report", limit: 5, rootDir });
-    assert.equal(page1Gen1.ok, true);
-    assert.equal(page1Gen1.generation, "generation-000001");
-    assert.equal(page1Gen1.items.length, 5);
-
-    // Now build generation-000002 with a new object added and one removed
-    const updatedObjects = [
-      ...initialObjects.slice(1),
-      { Key: "dir-9/new_report_2026.pdf", Size: 999, LastModified: now, ETag: '"new"' },
-    ];
-    writeDirtyMarker(scope, "admin-refresh", rootDir);
-    const c2 = createMockS3Client(updatedObjects);
-    const res2 = await buildBucketIndexGeneration(scope, c2, {
+    const res2 = await buildBucketIndexGeneration(scope, midBuildClient, {
       bucketName: "backups",
       rootDir,
       listRequestsPerSecond: 1000,
-      retentionMs: 60_000, // Keep gen-1 alive for in-flight cursors
+      retentionMs: 20 * 60 * 1000,
+      minFreeBytes: 0,
     });
     assert.equal(res2.manifest.activeGeneration, "generation-000002");
 
-    // In-flight pagination pinned to generation-000001 still succeeds!
-    const page2Gen1 = querySearchIndex({
-      scope,
-      query: "report",
-      limit: 5,
-      generation: "generation-000001",
-      lastId: page1Gen1.nextLastId,
+    // 2a. Mid-build dirty marker MUST survive publish!
+    const survivingDirty = readDirtyMarker(scope, rootDir);
+    assert.ok(survivingDirty, "Mid-build dirty.json must not be cleared by finishing build");
+    assert.equal(survivingDirty.reason, "mid-build-upload");
+
+    // 2b. Old generation-000001 MUST NOT be deleted immediately even though its file mtime is 2h old,
+    // because its `retiredAt` timestamp is right now!
+    assert.ok(fs.existsSync(gen1Path), "Retired gen-1 must survive based on retiredAt, not file mtime");
+    const m2 = readBucketManifest(scope, rootDir);
+    assert.equal(m2.retiredGenerations.length, 1);
+    assert.equal(m2.retiredGenerations[0].generation, "generation-000001");
+
+    // Cleanup before retiredAt + retentionMs removes 0 files
+    assert.equal(cleanupOldGenerations(scope, { rootDir, retentionMs: 20 * 60 * 1000 }), 0);
+    assert.ok(fs.existsSync(gen1Path));
+
+    // Cleanup AFTER retiredAt + retentionMs removes generation-000001
+    const futureMs = Date.now() + 25 * 60 * 1000;
+    assert.equal(cleanupOldGenerations(scope, { rootDir, retentionMs: 20 * 60 * 1000, nowMs: futureMs }), 1);
+    assert.ok(!fs.existsSync(gen1Path));
+
+    // 3. Pre-publish verification failure discards build.tmp.sqlite and keeps gen-2 intact + restores dirty marker
+    await assert.rejects(
+      () =>
+        buildBucketIndexGeneration(scope, createMockS3Client(objects), {
+          bucketName: "backups",
+          rootDir,
+          listRequestsPerSecond: 1000,
+          minFreeBytes: 0,
+          verifyBucketIdentity: async (stage) => {
+            if (stage === "pre-publish") throw new Error("Alias rebound mid-build!");
+          },
+        }),
+      /Alias rebound mid-build/
+    );
+    assert.equal(readBucketManifest(scope, rootDir).activeGeneration, "generation-000002");
+    assert.ok(readDirtyMarker(scope, rootDir), "Dirty marker must be restored on build failure");
+
+    // 4. Disk space pre-check failure rejects cleanly before touching active generation
+    await assert.rejects(
+      () =>
+        buildBucketIndexGeneration(scope, createMockS3Client(objects), {
+          bucketName: "backups",
+          rootDir,
+          minFreeBytes: Number.MAX_SAFE_INTEGER,
+        }),
+      /Insufficient disk space/
+    );
+
+    // 5. `stale` MUST override `refreshing`!
+    const oldManifest = readBucketManifest(scope, rootDir);
+    oldManifest.scanCompletedAt = new Date(Date.now() - 10_000 * 1000).toISOString();
+    fs.writeFileSync(path.join(dir, "manifest.json"), JSON.stringify(oldManifest));
+    fs.writeFileSync(path.join(dir, "status.json"), JSON.stringify({ state: "refreshing" }));
+    const staleStatus = getBucketIndexStatus(scope, {
       rootDir,
+      enabled: true,
+      configured: true,
+      maxStaleSeconds: 3600,
     });
-    assert.equal(page2Gen1.ok, true);
-    assert.equal(page2Gen1.generation, "generation-000001");
-    assert.equal(page2Gen1.items.length, 5);
+    assert.equal(staleStatus.stale, true);
+    assert.equal(staleStatus.state, "stale", "Stale index must NOT report refreshing");
 
-    // New queries see generation-000002 with the newly added object
-    const gen2Search = querySearchIndex({ scope, query: "new_report_2026", limit: 10, rootDir });
-    assert.equal(gen2Search.ok, true);
-    assert.equal(gen2Search.generation, "generation-000002");
-    assert.equal(gen2Search.items.length, 1);
+    // 6. Config-first disable: bucket removed from SEARCH_INDEX_CONFIG_FILE -> state="disabled" despite disk manifest!
+    fs.writeFileSync(configFile, JSON.stringify({ buckets: [] }));
+    const disabledStatus = getBucketIndexStatus(scope, {
+      rootDir,
+      enabled: true,
+      env: { SEARCH_INDEX_ENABLED: "true", SEARCH_INDEX_CONFIG_FILE: configFile },
+    });
+    assert.equal(disabledStatus.state, "disabled");
 
-    // Cleanup with 0ms retention removes generation-000001 while preserving active generation-000002
-    const removed = cleanupOldGenerations(scope, { rootDir, retentionMs: 0 });
-    assert.equal(removed, 1);
-    const manifest = readBucketManifest(scope, rootDir);
-    assert.equal(manifest.activeGeneration, "generation-000002");
-
-    // Corrupting the active DB file returns graceful failure signal (no unhandled crash)
-    const dir = getBucketIndexDir(scope, rootDir);
-    fs.writeFileSync(path.join(dir, "generation-000002.sqlite"), "not a valid sqlite file");
+    // 7. Corrupt DB degrades cleanly
+    fs.writeFileSync(path.join(dir, "generation-000002.sqlite"), "corrupt-data");
     const corruptRes = querySearchIndex({ scope, query: "report", limit: 10, rootDir });
     assert.equal(corruptRes.ok, false);
     assert.equal(corruptRes.reason, "INDEX_CORRUPT_OR_UNREADABLE");
@@ -292,9 +320,9 @@ test("Short query (<3 chars) uses bounded scan window and paginates smoothly", a
       bucketName: "backups",
       rootDir,
       listRequestsPerSecond: 1000,
+      minFreeBytes: 0,
     });
 
-    // Window = 1000 rows: first two windows return 0 matches but complete=false!
     const p1 = querySearchIndex({ scope, query: "xy", limit: 50, lastId: 0, maxShortQueryScanRows: 1000, rootDir });
     assert.equal(p1.ok, true);
     assert.equal(p1.items.length, 0);
@@ -345,11 +373,11 @@ test("Scale benchmark: 100,000 objects across 5,000 virtual directories builds q
       bucketName: "backups",
       rootDir,
       listRequestsPerSecond: 10000,
+      minFreeBytes: 0,
     });
     const buildMs = Date.now() - buildStart;
     assert.equal(res.manifest.indexedObjects, total);
 
-    // High-selectivity needle query
     const q1Start = Date.now();
     const q1 = querySearchIndex({ scope, query: "needle_annual_report", limit: 100, rootDir });
     const q1Ms = Date.now() - q1Start;
@@ -357,7 +385,6 @@ test("Scale benchmark: 100,000 objects across 5,000 virtual directories builds q
     assert.equal(q1.items.length, 1);
     assert.ok(q1.items[0].Key.endsWith("Needle_Annual_Report_2026.pdf"));
 
-    // Low-selectivity query (".pdf" matches ALL 100,000 objects!) — tests O(limit) rowid pagination without full sort
     const q2Start = Date.now();
     const q2 = querySearchIndex({ scope, query: ".pdf", limit: 100, rootDir });
     const q2Ms = Date.now() - q2Start;

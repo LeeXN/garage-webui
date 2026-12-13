@@ -1,11 +1,12 @@
 import { S3Client, ListObjectsV2Command } from "@aws-sdk/client-s3";
-import { ScanCursorPayload } from "./search-auth";
+import { ScanCursorPayload, SearchAuthError } from "./search-auth";
 
 export interface SearchObjectItem {
   Key: string;
   Size: number;
   LastModified: string | null;
   ETag: string | null;
+  downloadRef?: string;
 }
 
 export interface ScanSearchOptions {
@@ -47,7 +48,6 @@ export function extractFilename(key: string): string {
 
 /**
  * Matches only the filename segment (never directory names), case-insensitively.
- * Assumes `foldedQuery` has already been passed through `foldName`.
  */
 export function matchFilename(key: string, foldedQuery: string): boolean {
   if (!foldedQuery) return false;
@@ -72,8 +72,8 @@ export function clampPageSize(requested?: number): number {
 }
 
 /**
- * Performs a flat, recursive, budgeted S3 ListObjectsV2 scan (omitting Delimiter).
- * Supports exact mid-page resumption without skipping or duplicating matching objects.
+ * Performs a flat, recursive, hard-timeout-budgeted S3 ListObjectsV2 scan (omitting Delimiter).
+ * Combines caller AbortSignal with per-request remaining time budget via AbortSignal.any().
  */
 export async function scanBucketObjects(
   client: S3Client,
@@ -91,7 +91,7 @@ export async function scanBucketObjects(
   const foldedQuery = foldName(options.query);
   const prefix = options.prefix || undefined;
 
-  const startTime = Date.now();
+  const deadline = Date.now() + timeoutMs;
   const items: SearchObjectItem[] = [];
 
   let currentPageToken: string | undefined = options.cursor?.pageToken;
@@ -100,27 +100,51 @@ export async function scanBucketObjects(
   let pagesScanned = 0;
 
   let complete = false;
-  let nextPageToken: string | undefined;
-  let lastConsumedKey: string | undefined;
+  let nextPageToken: string | undefined = currentPageToken;
+  let lastConsumedKey: string | undefined = resumeAfterKey;
 
   while (pagesScanned < maxPages) {
     if (options.signal?.aborted) {
-      break;
+      throw new SearchAuthError("Search request aborted", 499, "ABORTED");
     }
-    if (pagesScanned > 0 && Date.now() - startTime >= timeoutMs) {
+
+    const remainingMs = deadline - Date.now();
+    if (pagesScanned > 0 && remainingMs <= 50) {
       break;
     }
 
-    const page = await client.send(
-      new ListObjectsV2Command({
-        Bucket: options.bucket,
-        Prefix: prefix,
-        // Intentionally omit Delimiter for flat recursive enumeration
-        MaxKeys: 1000,
-        ContinuationToken: currentPageToken,
-      }),
-      options.signal ? { abortSignal: options.signal } : undefined
-    );
+    const pageTimeoutSignal = AbortSignal.timeout(Math.max(200, remainingMs));
+    const combinedSignal = options.signal
+      ? AbortSignal.any([options.signal, pageTimeoutSignal])
+      : pageTimeoutSignal;
+
+    let page;
+    try {
+      page = await client.send(
+        new ListObjectsV2Command({
+          Bucket: options.bucket,
+          Prefix: prefix,
+          // Intentionally omit Delimiter for flat recursive enumeration
+          MaxKeys: 1000,
+          ContinuationToken: currentPageToken,
+        }),
+        { abortSignal: combinedSignal }
+      );
+    } catch (err: unknown) {
+      const e = err as { name?: string };
+      if (options.signal?.aborted) {
+        throw new SearchAuthError("Search request aborted", 499, "ABORTED");
+      }
+      if (e?.name === "TimeoutError" || (e?.name === "AbortError" && pageTimeoutSignal.aborted)) {
+        if (pagesScanned > 0) {
+          // Return partial progress + valid continuation cursor cleanly
+          complete = false;
+          break;
+        }
+        throw new SearchAuthError("S3 scan timed out waiting for Garage", 504, "SCAN_TIMEOUT");
+      }
+      throw err;
+    }
 
     pagesScanned += 1;
     const contents = page.Contents || [];
@@ -132,7 +156,6 @@ export async function scanBucketObjects(
       const key = obj.Key;
       if (!key) continue;
 
-      // Skip items already consumed from this exact S3 page in a prior request
       if (resumeAfterKey !== undefined) {
         if (compareUtf8Keys(key, resumeAfterKey) <= 0) {
           continue;
@@ -152,12 +175,10 @@ export async function scanBucketObjects(
         if (items.length >= limit) {
           const hasMoreInPage = i < contents.length - 1;
           if (hasMoreInPage) {
-            // Re-read this exact S3 page on the next call and resume strictly after `key`
             nextPageToken = currentPageToken;
             lastConsumedKey = key;
             complete = false;
           } else if (isTruncated) {
-            // Finished this page right on the last item; advance to next S3 page
             nextPageToken = page.NextContinuationToken;
             lastConsumedKey = undefined;
             complete = false;
@@ -172,7 +193,6 @@ export async function scanBucketObjects(
       }
     }
 
-    // Only apply resumeAfterKey to the first page fetched in this call
     resumeAfterKey = undefined;
 
     if (stoppedMidPage) {
@@ -186,13 +206,11 @@ export async function scanBucketObjects(
       break;
     }
 
-    // Advance to the next S3 page
     currentPageToken = page.NextContinuationToken;
     nextPageToken = currentPageToken;
     lastConsumedKey = undefined;
 
-    // Check time budget before fetching another page
-    if (Date.now() - startTime >= timeoutMs) {
+    if (Date.now() >= deadline) {
       complete = false;
       break;
     }

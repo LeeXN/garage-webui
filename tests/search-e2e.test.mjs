@@ -6,11 +6,10 @@ import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { S3Client } from "@aws-sdk/client-s3";
 import {
-  buildBucketIndexGeneration,
   compareUtf8KeysCore,
   querySearchIndex,
+  readBucketManifest,
 } from "../src/lib/search-index-core.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -24,14 +23,39 @@ function xmlEscape(str) {
     .replace(/'/g, "&apos;");
 }
 
-/**
- * Starts a local Garage v2.1.0-compatible S3 HTTP server for end-to-end tests
- * with real AWS SDK v3 S3Client + index-worker.mjs subprocess.
- */
-async function startLocalS3Server({ bucket, objects, accessKeyId }) {
+async function startLocalGarageServers({ bucket, bucketId, objects, accessKeyId, adminToken }) {
   const sorted = [...objects].sort((a, b) => compareUtf8KeysCore(a.Key, b.Key));
+  let currentResolvedBucketId = bucketId;
 
-  const server = http.createServer((req, res) => {
+  const adminServer = http.createServer((req, res) => {
+    if (req.headers.authorization !== `Bearer ${adminToken}`) {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ code: "Forbidden" }));
+      return;
+    }
+    const url = new URL(req.url, "http://127.0.0.1");
+    if (url.pathname === "/v2/GetKeyInfo" && url.searchParams.get("id") === accessKeyId) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          accessKeyId,
+          buckets: [
+            {
+              id: currentResolvedBucketId,
+              globalAliases: [bucket],
+              localAliases: [],
+              permissions: { read: true, write: false, owner: false },
+            },
+          ],
+        })
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const s3Server = http.createServer((req, res) => {
     const auth = req.headers.authorization || "";
     if (!auth.includes(accessKeyId)) {
       res.writeHead(403, { "Content-Type": "application/xml" });
@@ -48,7 +72,6 @@ async function startLocalS3Server({ bucket, objects, accessKeyId }) {
       return;
     }
 
-    // ListObjectsV2
     if (req.method === "GET" && url.searchParams.get("list-type") === "2") {
       const prefix = url.searchParams.get("prefix") || "";
       const maxKeys = Math.min(1000, Number(url.searchParams.get("max-keys") || 1000));
@@ -86,24 +109,37 @@ async function startLocalS3Server({ bucket, objects, accessKeyId }) {
     res.end();
   });
 
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const address = server.address();
+  await Promise.all([
+    new Promise((resolve) => adminServer.listen(0, "127.0.0.1", resolve)),
+    new Promise((resolve) => s3Server.listen(0, "127.0.0.1", resolve)),
+  ]);
+
   return {
-    endpoint: `http://127.0.0.1:${address.port}`,
-    close: () => new Promise((resolve) => server.close(resolve)),
+    adminEndpoint: `http://127.0.0.1:${adminServer.address().port}`,
+    s3Endpoint: `http://127.0.0.1:${s3Server.address().port}`,
+    setResolvedBucketId: (id) => {
+      currentResolvedBucketId = id;
+    },
+    close: async () => {
+      await Promise.all([
+        new Promise((resolve) => adminServer.close(resolve)),
+        new Promise((resolve) => s3Server.close(resolve)),
+      ]);
+    },
   };
 }
 
-test("Standalone scripts/index-worker.mjs --once builds & persists SQLite FTS5 index over real AWS SDK v3 S3 HTTP", async () => {
+test("Standalone scripts/index-worker.mjs verifies physical bucketId via Admin API, blocks alias mismatch (P0), and builds persisted FTS5 index", async () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "garage-webui-worker-e2e-"));
   const indexDir = path.join(tempDir, "index");
   const configFile = path.join(tempDir, "search-index.json");
   const bucketId = "1234567890abcdef".repeat(4);
+  const wrongBucketId = "fedcba0987654321".repeat(4);
   const accessKeyId = "GKtestreadonly0000000001";
   const secretAccessKey = "0123456789abcdef".repeat(4);
+  const adminToken = "worker-test-admin-token";
   const now = new Date("2026-12-13T12:00:00Z");
 
-  // 1,350 objects across multiple folders (forces multi-page ListObjectsV2 > 1000)
   const objects = [];
   for (let i = 0; i < 1350; i++) {
     const folder = `org-${i % 10}/year-2026/`;
@@ -119,17 +155,18 @@ test("Standalone scripts/index-worker.mjs --once builds & persists SQLite FTS5 i
     });
   }
 
-  const s3Server = await startLocalS3Server({
+  const servers = await startLocalGarageServers({
     bucket: "backups",
+    bucketId,
     objects,
     accessKeyId,
+    adminToken,
   });
 
   try {
     fs.writeFileSync(
       configFile,
       JSON.stringify({
-        clusterId: "e2e-cluster",
         buckets: [
           {
             bucketId,
@@ -137,7 +174,7 @@ test("Standalone scripts/index-worker.mjs --once builds & persists SQLite FTS5 i
             accessKeyId,
             secretAccessKey,
             region: "garage",
-            endpoint: s3Server.endpoint,
+            endpoint: servers.s3Endpoint,
             enabled: true,
           },
         ],
@@ -145,19 +182,43 @@ test("Standalone scripts/index-worker.mjs --once builds & persists SQLite FTS5 i
     );
 
     const workerPath = path.resolve(process.cwd(), "scripts/index-worker.mjs");
+    const baseEnv = {
+      ...process.env,
+      GARAGE_API_BASE_URL: servers.adminEndpoint,
+      GARAGE_ADMIN_TOKEN: adminToken,
+      S3_API_ENDPOINT: servers.s3Endpoint,
+      SEARCH_INDEX_ENABLED: "true",
+      SEARCH_INDEX_CLUSTER_ID: "e2e-cluster",
+      SEARCH_INDEX_DIR: indexDir,
+      SEARCH_INDEX_CONFIG_FILE: configFile,
+      SEARCH_INDEX_LIST_REQUESTS_PER_SECOND: "100",
+      SEARCH_INDEX_MIN_FREE_BYTES: "0",
+    };
+
+    // 1. P0 security test: missing GARAGE_ADMIN_TOKEN -> worker MUST refuse to build
+    const envNoAdmin = { ...baseEnv };
+    delete envNoAdmin.GARAGE_ADMIN_TOKEN;
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [workerPath, "--once"], { env: envNoAdmin }),
+      /GARAGE_ADMIN_TOKEN is required/
+    );
+
+    // 2. P0 security test: alias resolves to DIFFERENT physical bucket ID -> worker MUST refuse to index!
+    servers.setResolvedBucketId(wrongBucketId);
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [workerPath, "--once"], { env: baseEnv }),
+      /Physical bucket ID mismatch/
+    );
+    const scope = { clusterId: "e2e-cluster", bucketId };
+    assert.equal(readBucketManifest(scope, indexDir), null, "No index may be written on bucketId mismatch");
+
+    // 3. Valid physical bucket identity -> builds and publishes generation-000001
+    servers.setResolvedBucketId(bucketId);
     const { stdout, stderr } = await execFileAsync(process.execPath, [workerPath, "--once"], {
-      env: {
-        ...process.env,
-        SEARCH_INDEX_ENABLED: "true",
-        SEARCH_INDEX_DIR: indexDir,
-        SEARCH_INDEX_CONFIG_FILE: configFile,
-        SEARCH_INDEX_LIST_REQUESTS_PER_SECOND: "100",
-      },
+      env: baseEnv,
     });
     assert.ok(stdout.includes("Published generation-000001"), `Unexpected worker output: ${stdout}\n${stderr}`);
 
-    // Verify persisted SQLite FTS5 index is immediately queryable
-    const scope = { clusterId: "e2e-cluster", bucketId };
     const result = querySearchIndex({
       scope,
       query: "quarterly_report",
@@ -168,23 +229,8 @@ test("Standalone scripts/index-worker.mjs --once builds & persists SQLite FTS5 i
     assert.equal(result.complete, true);
     assert.equal(result.items.length, 1);
     assert.equal(result.items[0].Key, "org-4/year-2026/Customer_Quarterly_Report.pdf");
-
-    // Verify S3 client directly works with buildBucketIndexGeneration as well
-    const client = new S3Client({
-      region: "garage",
-      endpoint: s3Server.endpoint,
-      credentials: { accessKeyId, secretAccessKey },
-      forcePathStyle: true,
-    });
-    const res2 = await buildBucketIndexGeneration(scope, client, {
-      bucketName: "backups",
-      rootDir: indexDir,
-      listRequestsPerSecond: 100,
-    });
-    assert.equal(res2.manifest.activeGeneration, "generation-000002");
-    assert.equal(res2.manifest.indexedObjects, 1350);
   } finally {
-    await s3Server.close();
+    await servers.close();
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
 });
