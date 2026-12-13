@@ -1,4 +1,4 @@
-name: Docker Build
+name: CI & Docker Build
 
 on:
   push:
@@ -8,15 +8,42 @@ on:
     branches: [ "master", "main" ]
 
 env:
-  # Use docker.io for Docker Hub if empty
   REGISTRY: docker.io
-  # Use the repository name as the image name, or customize it
-  # IMAGE_NAME: ${{ github.repository }}
-  # Using the pattern from the original file (assuming secrets are set)
   IMAGE_NAME: ${{ secrets.DOCKER_USERNAME }}/garage-webui
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+      - name: Lint search, S3, and browser modules
+        run: npx eslint src/lib/search-auth.ts src/lib/s3-search.ts src/lib/download-ticket.ts src/lib/search-index.ts src/lib/search-index-core.mjs src/app/api/s3 src/app/s3-proxy src/app/api/garage src/hooks/use-object-search.ts "src/app/buckets/[bucketName]/browse/page.tsx" scripts/index-worker.mjs
+
+      - name: Run unit & worker tests
+        run: npm test
+
+      - name: Build Next.js
+        run: npm run build
+
+      - name: Run live Next.js standalone E2E tests
+        run: node tests/live-server-e2e.mjs
+
   build:
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -29,8 +56,6 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      # Login against a Docker registry except on PR
-      # https://github.com/docker/login-action
       - name: Log into registry ${{ env.REGISTRY }}
         if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
@@ -39,8 +64,6 @@ jobs:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
-      # Extract metadata (tags, labels) for Docker
-      # https://github.com/docker/metadata-action
       - name: Extract Docker metadata
         id: meta
         uses: docker/metadata-action@v5
@@ -50,11 +73,9 @@ jobs:
             type=ref,event=branch
             type=ref,event=pr
             type=semver,pattern=v{{version}}
-            type=semver,pattern={{major}}.\{{minor}}
+            type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable={{is_default_branch}}
 
-      # Build and push Docker image with Buildx (don't push on PR)
-      # https://github.com/docker/build-push-action
       - name: Build and push Docker image
         id: build-and-push
         uses: docker/build-push-action@v5

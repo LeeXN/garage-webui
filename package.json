@@ -6,7 +6,9 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test": "node --test tests/*.test.mjs",
+    "index-worker": "node scripts/index-worker.mjs"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.948.0",

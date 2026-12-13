@@ -4,7 +4,12 @@ A modern, feature-rich Web UI for [Garage S3](https://garagehq.deuxfleurs.fr/), 
 
 > **Compatibility Note:**
 >
-> Currently, we support **[Garage v2.1.0](https://git.deuxfleurs.fr/Deuxfleurs/garage/releases/tag/v2.1.0)**.
+> - **Fully Supported & Tested:** **[Garage v2.1.0](https://git.deuxfleurs.fr/Deuxfleurs/garage/releases/tag/v2.1.0)** and **[Garage v2.2.0](https://git.deuxfleurs.fr/Deuxfleurs/garage/releases/tag/v2.2.0)** (no wire-level Admin API changes between v2.1.0 and v2.2.0).
+> - **Backward-Compatible (v2.x):** Garage **v2.3.0**, **v2.4.0 / v2.4.1**, **v2.5.0**, and **v2.6.0** remain backward-compatible with existing Admin API v2 calls. New API capabilities introduced in these versions are tracked incrementally:
+>   - Garage v2.3.0 additions (Admin CORS/Lifecycle, Website routing rules, structured cluster/node stats): [#2](https://github.com/LeeXN/garage-webui/issues/2)
+>   - Garage v2.4.0 / v2.4.1 additions (layout computation stats, expanded node info): [#3](https://github.com/LeeXN/garage-webui/issues/3)
+>   - Garage v2.5.0 / v2.6.0 additions (`ListBucketsInfo`, `ListKeysInfo`, pagination, resync queue length; note v2.6.0 has no Admin API changes vs v2.5.0): [#4](https://github.com/LeeXN/garage-webui/issues/4)
+> - **Garage v3.0.0 (Beta):** Introduces breaking Admin API schema changes (e.g. unified `websiteAccess` object, removed `freeform` stats, `garage_` metrics prefix) and new features (anonymous access, tagging), tracked in [#5](https://github.com/LeeXN/garage-webui/issues/5).
 >
 > The `main` branch will always track the latest stable version of Garage. Historical versions will be preserved via git tags, like `v2.1.0-20251211`.
 
@@ -65,10 +70,72 @@ The application can be configured using environment variables:
 
 | Variable | Description | Required |
 |----------|-------------|----------|
-| `GARAGE_ADMIN_TOKEN` | The admin token for your Garage instance. Required for Admin features. | Yes (for Admin) |
+| `GARAGE_ADMIN_TOKEN` | The admin token for your Garage instance. Required for Admin features and resolving physical bucket IDs for search indexing. | Yes (for Admin) |
 | `GARAGE_API_BASE_URL` | The URL of your Garage Admin API (e.g., `http://localhost:3903`). | Yes |
-| `S3_API_ENDPOINT` | The S3 API endpoint (e.g., `http://localhost:3900`). Used for proxying S3 requests. | Yes |
-| `SHARE_ENCRYPTION_SECRET` | A secret string used to encrypt share tokens. Should be a long, random string. | No (Defaults to dev secret) |
+| `S3_API_ENDPOINT` | The S3 API endpoint (e.g., `http://localhost:3900`). Used for S3 operations and endpoint allowlisting. | Yes |
+| `ALLOWED_S3_ENDPOINTS` | Optional comma-separated list of additional trusted S3 endpoint origins allowed for proxy/API requests. | No |
+| `SHARE_ENCRYPTION_SECRET` | A secret string used to encrypt share tokens and sign search cursors. Should be a long, random string. | No (Defaults to dev secret) |
+| `SEARCH_INDEX_ENABLED` | Set to `true` to enable optional per-bucket SQLite FTS5 search indexes. | No (`false`) |
+| `SEARCH_INDEX_DIR` | Persistent directory where per-bucket SQLite search indexes are stored. | No (`/data/search-index`) |
+| `SEARCH_INDEX_CONFIG_FILE` | Path to JSON config file specifying buckets and read-only keys for the background index worker. | No |
+| `SEARCH_INDEX_REFRESH_INTERVAL` | Default refresh interval in seconds for indexed buckets. | No (`3600`) |
+| `SEARCH_INDEX_MAX_STALE_SECONDS` | Max age in seconds before an index is considered stale and falls back to live scan. | No (`7200`) |
+| `SEARCH_INDEX_LIST_REQUESTS_PER_SECOND` | Rate limit for background `ListObjectsV2` requests during index builds. | No (`5`) |
+| `SEARCH_SCAN_MAX_PAGES_PER_REQUEST` | Max S3 pages scanned per live-scan HTTP request. | No (`10`) |
+| `SEARCH_SCAN_TIMEOUT_MS` | Time budget in milliseconds per live-scan HTTP request. | No (`5000`) |
+
+### Recursive Object Search & Optional SQLite Index
+
+The Bucket Browser includes recursive filename search (case-insensitive substring matching, scoped to either the entire bucket or the current folder, with direct streaming downloads):
+
+- **Default (Live Scan)**: Works out of the box for any bucket using budgeted, flat `ListObjectsV2` pagination with signed continuation cursors.
+- **Optional Persistent SQLite FTS5 Index** (recommended for buckets with 100k–1M+ objects): Run the bundled standalone index worker (`node scripts/index-worker.mjs`) sharing the `SEARCH_INDEX_DIR` volume and a read-only `SEARCH_INDEX_CONFIG_FILE`:
+
+```json
+{
+  "buckets": [
+    {
+      "bucketId": "<64-char-physical-bucket-id>",
+      "bucketName": "backups",
+      "accessKeyId": "<read-only-key-id>",
+      "secretAccessKey": "<read-only-secret>",
+      "refreshIntervalSeconds": 3600,
+      "enabled": true
+    }
+  ]
+}
+```
+
+Example Docker Compose snippet:
+
+```yaml
+services:
+  garage-webui:
+    image: leex2019/garage-webui:latest
+    environment:
+      GARAGE_API_BASE_URL: http://garage:3903
+      GARAGE_ADMIN_TOKEN: ${GARAGE_ADMIN_TOKEN}
+      S3_API_ENDPOINT: http://garage:3900
+      SEARCH_INDEX_ENABLED: "true"
+      SEARCH_INDEX_DIR: /data/search-index
+      SEARCH_INDEX_CONFIG_FILE: /run/secrets/search-index.json
+    volumes:
+      - ./search-index:/data/search-index
+      - ./search-index.json:/run/secrets/search-index.json:ro
+
+  garage-search-worker:
+    image: leex2019/garage-webui:latest
+    command: ["node", "scripts/index-worker.mjs"]
+    environment:
+      GARAGE_API_BASE_URL: http://garage:3903
+      S3_API_ENDPOINT: http://garage:3900
+      SEARCH_INDEX_ENABLED: "true"
+      SEARCH_INDEX_DIR: /data/search-index
+      SEARCH_INDEX_CONFIG_FILE: /run/secrets/search-index.json
+    volumes:
+      - ./search-index:/data/search-index
+      - ./search-index.json:/run/secrets/search-index.json:ro
+```
 
 ## Features
 
