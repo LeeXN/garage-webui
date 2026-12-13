@@ -463,10 +463,12 @@ async function main() {
     assert.equal(list2.IsTruncated, false);
     console.log("  PASS: Directory browse pagination (>1000 objects)");
 
-    // 2. Live scan BEFORE index exists: mid-page cutoff + cursor expiresAt NOT extended across pages!
+    // 2. Live scan BEFORE index exists: mid-page cutoff + fixed expiresAt + Live Scan downloadRef + scan cursor bucketId binding!
     const collectedScan = [];
     let cursor = null;
     let firstExpiresAt = null;
+    let firstScanItem = null;
+    let firstScanCursor = null;
     let scanCalls = 0;
     while (scanCalls++ < 10) {
       const res = await postS3({
@@ -478,8 +480,13 @@ async function main() {
       assert.equal(res.headers.get("cache-control"), "private, no-store");
       const data = await res.json();
       assert.equal(data.mode, "scan");
+      if (!firstScanItem && data.items.length > 0) {
+        firstScanItem = data.items[0];
+        assert.ok(firstScanItem.downloadRef, "Live Scan items must carry signed downloadRef when Admin API is configured");
+      }
       collectedScan.push(...data.items.map((i) => i.Key));
       if (data.nextCursor) {
+        if (!firstScanCursor) firstScanCursor = data.nextCursor;
         const decoded = decodeCursorPayload(data.nextCursor);
         if (firstExpiresAt === null) {
           firstExpiresAt = decoded.expiresAt;
@@ -492,7 +499,25 @@ async function main() {
     }
     assert.equal(collectedScan.length, 154);
     assert.equal(new Set(collectedScan).size, 154);
-    console.log("  PASS: Live S3 scan mid-page pagination & fixed session expiresAt");
+
+    // P1: Rebinding alias mid-Live-Scan invalidates both scan cursor (400) AND Live Scan downloadRef (409)!
+    cluster.rebindAliasAtoB();
+    assert.equal(
+      (await postS3({ action: "search", config: rwConfig, params: { bucket: "backups", query: "report", cursor: firstScanCursor } })).status,
+      400,
+      "Live Scan cursor must be bound to physical bucketId"
+    );
+    assert.equal(
+      (await postS3({
+        action: "download-ticket",
+        config: rwConfig,
+        params: { bucket: "backups", key: firstScanItem.Key, etag: firstScanItem.ETag, downloadRef: firstScanItem.downloadRef },
+      })).status,
+      409,
+      "Live Scan downloadRef must detect alias rebinding before download"
+    );
+    cluster.restoreAliasA();
+    console.log("  PASS: Live S3 scan mid-page pagination, fixed expiresAt, and physical bucketId binding");
 
     // 3. Live scan 0-match budget continuation
     const late1 = await (
@@ -549,13 +574,76 @@ async function main() {
       "Read-only user must NOT be able to mark index dirty"
     );
 
-    // Indexed search runs via Worker Thread & returns signed downloadRef!
+    // Indexed search runs via Worker Thread, returns signed downloadRef AND pinned firstPageCursor!
     const idxData = await (
       await postS3({ action: "search", config: rwConfig, params: { bucket: "backups", query: "Annual_Report", mode: "auto", limit: 50 } })
     ).json();
     assert.equal(idxData.mode, "index");
     assert.equal(idxData.items.length, 1);
     assert.ok(idxData.items[0].downloadRef, "Indexed result must include signed downloadRef");
+    assert.ok(idxData.firstPageCursor, "Indexed search must return pinned firstPageCursor for Previous Page");
+
+    // P1: Test firstPageCursor stays pinned to generation-000001 even after generation-000002 publishes!
+    cluster.putObj(cluster.bucketIdA, "extra/Annual_Report_Gen2.pdf", "gen2 content", '"etag-gen2"');
+    await execFileAsync(process.execPath, [workerPath, "--once"], {
+      env: {
+        ...process.env,
+        GARAGE_API_BASE_URL: cluster.adminEndpoint,
+        GARAGE_ADMIN_TOKEN: cluster.adminToken,
+        S3_API_ENDPOINT: cluster.s3Endpoint,
+        SEARCH_INDEX_ENABLED: "true",
+        SEARCH_INDEX_CLUSTER_ID: "live-e2e",
+        SEARCH_INDEX_DIR: indexDir,
+        SEARCH_INDEX_CONFIG_FILE: configFile,
+        SEARCH_INDEX_LIST_REQUESTS_PER_SECOND: "100",
+        SEARCH_INDEX_MIN_FREE_BYTES: "0",
+      },
+    });
+    // Fresh search sees 2 items (generation-000002)
+    const freshGen2 = await (
+      await postS3({ action: "search", config: rwConfig, params: { bucket: "backups", query: "Annual_Report", mode: "auto", limit: 50 } })
+    ).json();
+    assert.equal(freshGen2.items.length, 2, "Fresh search should read generation-000002");
+
+    // Returning to Page 1 with firstPageCursor stays pinned to generation-000001 (1 item!)
+    const pinnedGen1 = await (
+      await postS3({
+        action: "search",
+        config: rwConfig,
+        params: { bucket: "backups", query: "Annual_Report", mode: "auto", limit: 50, cursor: idxData.firstPageCursor },
+      })
+    ).json();
+    assert.equal(pinnedGen1.mode, "index");
+    assert.equal(pinnedGen1.items.length, 1, "firstPageCursor must stay pinned to generation-000001");
+
+    // P1: Disabling bucket in config MUST immediately reject existing signed index cursors (409 INDEX_DISABLED)!
+    const origConfigText = fs.readFileSync(configFile, "utf8");
+    fs.writeFileSync(configFile, JSON.stringify({ buckets: [] }));
+    const disabledCursorRes = await postS3({
+      action: "search",
+      config: rwConfig,
+      params: { bucket: "backups", query: "Annual_Report", mode: "auto", cursor: idxData.firstPageCursor },
+    });
+    assert.equal(disabledCursorRes.status, 409, "Disabled index must reject previously signed index cursors");
+    assert.equal((await disabledCursorRes.json()).code, "INDEX_DISABLED");
+    fs.writeFileSync(configFile, origConfigText);
+
+    // P1: Stale index MUST immediately reject existing signed index cursors (409 INDEX_STALE)!
+    const idxDirForStale = getBucketIndexDir({ clusterId: "live-e2e", bucketId: cluster.bucketIdA }, indexDir);
+    const manifestFile = path.join(idxDirForStale, "manifest.json");
+    const origManifestText = fs.readFileSync(manifestFile, "utf8");
+    const staleManifest = JSON.parse(origManifestText);
+    staleManifest.scanCompletedAt = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+    fs.writeFileSync(manifestFile, JSON.stringify(staleManifest));
+    const staleCursorRes = await postS3({
+      action: "search",
+      config: rwConfig,
+      params: { bucket: "backups", query: "Annual_Report", mode: "auto", cursor: idxData.firstPageCursor },
+    });
+    assert.equal(staleCursorRes.status, 409, "Stale index must reject previously signed index cursors");
+    assert.equal((await staleCursorRes.json()).code, "INDEX_STALE");
+    fs.writeFileSync(manifestFile, origManifestText);
+    console.log("  PASS: firstPageCursor generation pinning & disabled/stale cursor rejection (409)");
 
     // 6. Download Ticket security: search-time downloadRef alias-rebind (409), HeadObject pre-check (412/404), 200 stream, 206 Range
     const annualObj = idxData.items[0];
@@ -608,7 +696,7 @@ async function main() {
 
     // 7. Explicit mode="index" degrades to Live Scan on corrupt DB AND page 2 STILL SUCCEEDS!
     const idxDir = getBucketIndexDir({ clusterId: "live-e2e", bucketId: cluster.bucketIdA }, indexDir);
-    fs.writeFileSync(path.join(idxDir, "generation-000001.sqlite"), "corrupt");
+    fs.writeFileSync(path.join(idxDir, "generation-000002.sqlite"), "corrupt");
 
     const deg1Res = await postS3({
       action: "search",

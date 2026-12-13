@@ -209,10 +209,14 @@ export function useObjectSearch({
       let batchCursor: string | null = opts.startCursor
       let isDone = false
       let lastNextCursor: string | null = null
+      let capturedFirstPageCursor: string | null = null
+
+      const isStaleRequest = () =>
+        controller.signal.aborted || abortRef.current !== controller
 
       try {
         while (collected.length < PAGE_SIZE) {
-          if (controller.signal.aborted) {
+          if (isStaleRequest()) {
             return
           }
 
@@ -236,8 +240,15 @@ export function useObjectSearch({
           })
 
           const data = await res.json().catch(() => ({ error: res.statusText }))
+          if (isStaleRequest()) {
+            return
+          }
           if (!res.ok) {
             throw new Error(data.error || res.statusText)
+          }
+
+          if (opts.resetHistory && !capturedFirstPageCursor && typeof data.firstPageCursor === "string") {
+            capturedFirstPageCursor = data.firstPageCursor
           }
 
           const batchItems: SearchResultItem[] = data.items || []
@@ -266,15 +277,24 @@ export function useObjectSearch({
           batchCursor = lastNextCursor
         }
 
-        // Record next page's starting cursor in history for Previous/Next navigation
-        if (!isDone && lastNextCursor) {
-          setPageCursors((prev) => {
-            const copy = prev.slice(0, opts.targetPage)
-            copy[opts.targetPage] = lastNextCursor
-            return copy
-          })
+        if (isStaleRequest()) {
+          return
         }
+
+        // Preserve pinned generation cursor for Page 1 AND record Page N+1 start cursor
+        setPageCursors((prev) => {
+          const copy = opts.resetHistory
+            ? [capturedFirstPageCursor]
+            : prev.slice(0, opts.targetPage)
+          if (!isDone && lastNextCursor) {
+            copy[opts.targetPage] = lastNextCursor
+          }
+          return copy
+        })
       } catch (err: unknown) {
+        if (isStaleRequest()) {
+          return
+        }
         const e = err as { name?: string; message?: string }
         if (e?.name === "AbortError") {
           setWasCancelled(true)

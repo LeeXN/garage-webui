@@ -334,9 +334,15 @@ export async function POST(req: NextRequest) {
                 await verifyS3ReadAccess(client, bucket, prefix || undefined, req.signal);
 
                 const foldedQuery = foldName(query);
-                const scope = isSearchIndexEnabled()
-                    ? await resolveIndexScope(config.accessKeyId, bucket, req.signal)
-                    : null;
+                // Always attempt to resolve physical bucketId when Admin API is configured,
+                // so BOTH index search AND live scan bind physical bucket identity.
+                const resolvedBucket = await resolvePhysicalBucketId(config.accessKeyId, bucket, req.signal);
+                const resolvedBucketId = resolvedBucket?.permissions.read ? resolvedBucket.bucketId : undefined;
+
+                const scope =
+                    isSearchIndexEnabled() && resolvedBucketId
+                        ? { clusterId: getTrustedClusterId(), bucketId: resolvedBucketId }
+                        : null;
                 const indexStatus = scope
                     ? getIndexStatusForScope(scope)
                     : {
@@ -373,6 +379,7 @@ export async function POST(req: NextRequest) {
                     kind: "scan",
                     accessKeyId: config.accessKeyId,
                     bucket,
+                    bucketId: resolvedBucketId,
                     prefix,
                     foldedQuery,
                 });
@@ -394,6 +401,19 @@ export async function POST(req: NextRequest) {
                     });
                     sessionExpiresAt = verified.expiresAt;
                     if (verified.kind === "index") {
+                        // Enforce current index enablement and staleness policy on continued cursors
+                        if (!scope || !indexStatus.enabled || indexStatus.state === "disabled") {
+                            return NextResponse.json(
+                                { error: "Search index has been disabled for this bucket; please start a new search", code: "INDEX_DISABLED" },
+                                { status: 409, headers: PRIVATE_NO_STORE }
+                            );
+                        }
+                        if (indexStatus.stale || indexStatus.state === "stale") {
+                            return NextResponse.json(
+                                { error: "Search index is stale; please re-run search using live scan", code: "INDEX_STALE" },
+                                { status: 409, headers: PRIVATE_NO_STORE }
+                            );
+                        }
                         decodedIndexCursor = verified;
                         useIndex = true;
                     } else {
@@ -414,6 +434,14 @@ export async function POST(req: NextRequest) {
                     });
 
                     if (idxRes.ok) {
+                        const firstPageCursor = signSearchCursor({
+                            version: 1,
+                            kind: "index",
+                            scopeHash: indexScopeHash,
+                            generation: idxRes.generation,
+                            lastId: 0,
+                            expiresAt: sessionExpiresAt,
+                        });
                         const nextCursor =
                             !idxRes.complete && idxRes.nextLastId !== null
                                 ? signSearchCursor({
@@ -426,7 +454,6 @@ export async function POST(req: NextRequest) {
                                 })
                                 : null;
 
-                        // Bind search-time physical bucketId into every indexed item via signed downloadRef
                         const signedItems = idxRes.items.map((item) => ({
                             ...item,
                             downloadRef: signDownloadRef({
@@ -442,6 +469,7 @@ export async function POST(req: NextRequest) {
                             {
                                 mode: "index",
                                 items: signedItems,
+                                firstPageCursor,
                                 nextCursor,
                                 complete: idxRes.complete,
                                 scannedObjects: idxRes.scannedObjects,
@@ -485,10 +513,24 @@ export async function POST(req: NextRequest) {
                         })
                         : null;
 
+                    // Bind search-time physical bucketId into Live Scan items too whenever Admin API resolved it
+                    const scanItems = resolvedBucketId
+                        ? scanRes.items.map((item) => ({
+                            ...item,
+                            downloadRef: signDownloadRef({
+                                bucketId: resolvedBucketId,
+                                key: item.Key,
+                                etag: item.ETag,
+                                accessKeyId: config.accessKeyId,
+                                expiresAt: sessionExpiresAt,
+                            }),
+                        }))
+                        : scanRes.items;
+
                     return NextResponse.json(
                         {
                             mode: "scan",
-                            items: scanRes.items,
+                            items: scanItems,
                             nextCursor,
                             complete: scanRes.complete,
                             scannedObjects: scanRes.scannedObjects,
@@ -620,7 +662,7 @@ export async function POST(req: NextRequest) {
                 if (status.state !== "disabled") {
                     const writeRes = markIndexDirtyForScope(scope, "webui-upload", { force: false });
                     return NextResponse.json(
-                        { marked: !writeRes.debounced, debounced: writeRes.debounced },
+                        { marked: true, coalesced: writeRes.coalesced },
                         { headers: PRIVATE_NO_STORE }
                     );
                 }

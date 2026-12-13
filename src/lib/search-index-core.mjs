@@ -78,7 +78,7 @@ export function isAllowedS3EndpointCore(candidate, env = process.env) {
 }
 
 /**
- * Resolves physical Garage bucket ID for (accessKeyId, bucketNameOrAlias) via Garage Admin API.
+ * Resolves physical Garage bucket ID and full key bucket list via Garage Admin API.
  * Precedence: localAliases -> globalAliases -> physical bucket id.
  */
 export async function resolvePhysicalBucketIdCore({
@@ -120,6 +120,10 @@ export async function resolvePhysicalBucketIdCore({
     }
 
     if (!matched || !matched.id) return null;
+    const readableBucketIds = buckets
+      .filter((b) => b && b.id && Boolean(b.permissions?.read))
+      .map((b) => String(b.id));
+
     return {
       bucketId: String(matched.id),
       permissions: {
@@ -127,6 +131,7 @@ export async function resolvePhysicalBucketIdCore({
         write: Boolean(matched.permissions?.write),
         owner: Boolean(matched.permissions?.owner),
       },
+      readableBucketIds,
     };
   } catch {
     return null;
@@ -223,42 +228,25 @@ export function readDirtyMarker(scope, rootDir = getSearchIndexRootDir()) {
 }
 
 /**
- * Writes dirty.json with optional cooldown/debounce to avoid rebuild storms.
- * Admin-initiated refreshes pass `force: true` to bypass cooldown.
+ * Writes dirty.json without dropping updates during cooldown.
+ * Cooldown throttling is enforced by the worker when scheduling builds (delay, never drop).
+ * Multiple rapid updates coalesce into a single dirty.json while preserving `force` if already set.
  */
 export function writeDirtyMarker(scope, reason, rootDir = getSearchIndexRootDir(), options = {}) {
   const dir = getBucketIndexDir(scope, rootDir);
   const dirtyPath = path.join(dir, "dirty.json");
   const force = Boolean(options.force);
-  const cooldownMs = Math.max(
-    0,
-    Number(options.cooldownMs ?? Number(process.env.SEARCH_INDEX_DIRTY_COOLDOWN_SECONDS || 60) * 1000)
-  );
+  const nowIso = new Date().toISOString();
 
-  if (!force && cooldownMs > 0) {
-    const existing = readJsonSafe(dirtyPath);
-    if (existing?.requestedAt) {
-      const elapsed = Date.now() - Date.parse(existing.requestedAt);
-      if (Number.isFinite(elapsed) && elapsed < cooldownMs) {
-        return { ...existing, debounced: true };
-      }
-    }
-    const manifest = readJsonSafe(path.join(dir, "manifest.json"));
-    if (manifest?.scanCompletedAt) {
-      const sinceBuild = Date.now() - Date.parse(manifest.scanCompletedAt);
-      if (Number.isFinite(sinceBuild) && sinceBuild < cooldownMs) {
-        return { requestedAt: manifest.scanCompletedAt, reason: reason || "debounced", debounced: true };
-      }
-    }
-  }
-
+  const existing = readJsonSafe(dirtyPath);
   const payload = {
-    requestedAt: new Date().toISOString(),
-    reason: reason || "manual",
-    force,
+    requestedAt: force ? nowIso : (existing?.requestedAt || nowIso),
+    latestAt: nowIso,
+    reason: force ? (reason || "admin-refresh") : (reason || existing?.reason || "update"),
+    force: Boolean(existing?.force || force),
   };
   writeJsonAtomic(dirtyPath, payload);
-  return { ...payload, debounced: false };
+  return { ...payload, coalesced: Boolean(existing) };
 }
 
 export function clearDirtyMarker(scope, rootDir = getSearchIndexRootDir()) {

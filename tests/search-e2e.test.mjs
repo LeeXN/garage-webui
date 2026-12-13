@@ -10,7 +10,10 @@ import {
   compareUtf8KeysCore,
   querySearchIndex,
   readBucketManifest,
+  readDirtyMarker,
+  writeDirtyMarker,
 } from "../src/lib/search-index-core.mjs";
+import { evaluateRebuildDecision } from "../scripts/index-worker.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -26,6 +29,7 @@ function xmlEscape(str) {
 async function startLocalGarageServers({ bucket, bucketId, objects, accessKeyId, adminToken }) {
   const sorted = [...objects].sort((a, b) => compareUtf8KeysCore(a.Key, b.Key));
   let currentResolvedBucketId = bucketId;
+  let extraReadableBuckets = [];
 
   const adminServer = http.createServer((req, res) => {
     if (req.headers.authorization !== `Bearer ${adminToken}`) {
@@ -46,6 +50,7 @@ async function startLocalGarageServers({ bucket, bucketId, objects, accessKeyId,
               localAliases: [],
               permissions: { read: true, write: false, owner: false },
             },
+            ...extraReadableBuckets,
           ],
         })
       );
@@ -120,6 +125,9 @@ async function startLocalGarageServers({ bucket, bucketId, objects, accessKeyId,
     setResolvedBucketId: (id) => {
       currentResolvedBucketId = id;
     },
+    setExtraReadableBuckets: (list) => {
+      extraReadableBuckets = list;
+    },
     close: async () => {
       await Promise.all([
         new Promise((resolve) => adminServer.close(resolve)),
@@ -129,7 +137,7 @@ async function startLocalGarageServers({ bucket, bucketId, objects, accessKeyId,
   };
 }
 
-test("Standalone scripts/index-worker.mjs verifies physical bucketId via Admin API, blocks alias mismatch (P0), and builds persisted FTS5 index", async () => {
+test("Standalone index-worker enforces P0 single-bucket key, rejects endpoint override & mismatch, and builds FTS5 index", async () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "garage-webui-worker-e2e-"));
   const indexDir = path.join(tempDir, "index");
   const configFile = path.join(tempDir, "search-index.json");
@@ -164,22 +172,25 @@ test("Standalone scripts/index-worker.mjs verifies physical bucketId via Admin A
   });
 
   try {
-    fs.writeFileSync(
-      configFile,
-      JSON.stringify({
-        buckets: [
-          {
-            bucketId,
-            bucketName: "backups",
-            accessKeyId,
-            secretAccessKey,
-            region: "garage",
-            endpoint: servers.s3Endpoint,
-            enabled: true,
-          },
-        ],
-      })
-    );
+    const writeConfig = (extra = {}) =>
+      fs.writeFileSync(
+        configFile,
+        JSON.stringify({
+          buckets: [
+            {
+              bucketId,
+              bucketName: "backups",
+              accessKeyId,
+              secretAccessKey,
+              region: "garage",
+              enabled: true,
+              ...extra,
+            },
+          ],
+        })
+      );
+
+    writeConfig();
 
     const workerPath = path.resolve(process.cwd(), "scripts/index-worker.mjs");
     const baseEnv = {
@@ -195,7 +206,7 @@ test("Standalone scripts/index-worker.mjs verifies physical bucketId via Admin A
       SEARCH_INDEX_MIN_FREE_BYTES: "0",
     };
 
-    // 1. P0 security test: missing GARAGE_ADMIN_TOKEN -> worker MUST refuse to build
+    // 1. P0: missing GARAGE_ADMIN_TOKEN -> refused
     const envNoAdmin = { ...baseEnv };
     delete envNoAdmin.GARAGE_ADMIN_TOKEN;
     await assert.rejects(
@@ -203,17 +214,41 @@ test("Standalone scripts/index-worker.mjs verifies physical bucketId via Admin A
       /GARAGE_ADMIN_TOKEN is required/
     );
 
-    // 2. P0 security test: alias resolves to DIFFERENT physical bucket ID -> worker MUST refuse to index!
+    // 2. P0: per-bucket endpoint override pointing to different origin -> refused
+    writeConfig({ endpoint: "http://127.0.0.1:9999" });
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [workerPath, "--once"], { env: baseEnv }),
+      /Per-bucket S3 endpoint override/
+    );
+    writeConfig();
+
+    // 3. P0: alias resolves to wrong physical bucketId -> refused
     servers.setResolvedBucketId(wrongBucketId);
     await assert.rejects(
       () => execFileAsync(process.execPath, [workerPath, "--once"], { env: baseEnv }),
       /Physical bucket ID mismatch/
     );
-    const scope = { clusterId: "e2e-cluster", bucketId };
-    assert.equal(readBucketManifest(scope, indexDir), null, "No index may be written on bucketId mismatch");
 
-    // 3. Valid physical bucket identity -> builds and publishes generation-000001
+    // 4. P0: worker key has read permission on a second bucket -> refused (prevents ABA swap leakage)
     servers.setResolvedBucketId(bucketId);
+    servers.setExtraReadableBuckets([
+      {
+        id: wrongBucketId,
+        globalAliases: ["tenant-b"],
+        localAliases: [],
+        permissions: { read: true, write: false, owner: false },
+      },
+    ]);
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [workerPath, "--once"], { env: baseEnv }),
+      /dedicated single-bucket read-only key/
+    );
+
+    const scope = { clusterId: "e2e-cluster", bucketId };
+    assert.equal(readBucketManifest(scope, indexDir), null, "No index may be published after security rejections");
+
+    // 5. Valid dedicated single-bucket key -> builds and publishes generation-000001
+    servers.setExtraReadableBuckets([]);
     const { stdout, stderr } = await execFileAsync(process.execPath, [workerPath, "--once"], {
       env: baseEnv,
     });
@@ -229,6 +264,60 @@ test("Standalone scripts/index-worker.mjs verifies physical bucketId via Admin A
     assert.equal(result.complete, true);
     assert.equal(result.items.length, 1);
     assert.equal(result.items[0].Key, "org-4/year-2026/Customer_Quarterly_Report.pdf");
+
+    // 6. P1 scheduling: dirty marker during cooldown is DELAYED (never dropped!), and failed force respects backoff
+    const writtenDirty = writeDirtyMarker(scope, "webui-upload", indexDir, { force: false });
+    assert.ok(readDirtyMarker(scope, indexDir), "Dirty marker must NEVER be dropped during cooldown");
+
+    const nowMs = Date.now();
+    const d1 = evaluateRebuildDecision(scope, { refreshIntervalSeconds: 3600 }, {
+      defaultIntervalSec: 3600,
+      rootDir: indexDir,
+      dirtyCooldownMs: 60_000,
+      nowMs: nowMs + 5_000,
+    });
+    assert.equal(d1.rebuild, false, "Non-forced dirty should wait during 60s cooldown");
+    assert.ok(d1.reason.includes("cooldown"));
+    assert.ok(readDirtyMarker(scope, indexDir), "Dirty marker must remain on disk while delayed");
+
+    const d2 = evaluateRebuildDecision(scope, { refreshIntervalSeconds: 3600 }, {
+      defaultIntervalSec: 3600,
+      rootDir: indexDir,
+      dirtyCooldownMs: 60_000,
+      nowMs: nowMs + 65_000,
+    });
+    assert.equal(d2.rebuild, true, "Delayed dirty marker must trigger rebuild once cooldown passes");
+
+    // Failed force request respects backoff until a NEW force request arrives
+    const forced1 = writeDirtyMarker(scope, "admin-refresh", indexDir, { force: true });
+    const backoffAfterForceFail = {
+      failures: 1,
+      nextRetryAt: nowMs + 30_000,
+      lastFailedForceAt: forced1.requestedAt,
+    };
+    const d3 = evaluateRebuildDecision(scope, { refreshIntervalSeconds: 3600 }, {
+      defaultIntervalSec: 3600,
+      rootDir: indexDir,
+      dirtyCooldownMs: 60_000,
+      nowMs: nowMs + 5_000,
+      backoffState: backoffAfterForceFail,
+    });
+    assert.equal(d3.rebuild, false, "Restored failed force request must respect backoff");
+    assert.ok(d3.reason.includes("backoff"));
+
+    // A brand-new admin force click bypasses backoff
+    await new Promise((r) => setTimeout(r, 10));
+    const forced2 = writeDirtyMarker(scope, "admin-refresh-retry", indexDir, { force: true });
+    assert.notEqual(forced2.requestedAt, forced1.requestedAt);
+    const d4 = evaluateRebuildDecision(scope, { refreshIntervalSeconds: 3600 }, {
+      defaultIntervalSec: 3600,
+      rootDir: indexDir,
+      dirtyCooldownMs: 60_000,
+      nowMs: nowMs + 5_000,
+      backoffState: backoffAfterForceFail,
+    });
+    assert.equal(d4.rebuild, true, "New admin force click must bypass backoff");
+    assert.ok(writtenDirty.requestedAt);
   } finally {
     await servers.close();
     fs.rmSync(tempDir, { recursive: true, force: true });

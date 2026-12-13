@@ -2,12 +2,18 @@
 /**
  * Standalone background Search Index Worker for Garage WebUI.
  *
- * Security requirements:
- * - Requires GARAGE_ADMIN_TOKEN & GARAGE_API_BASE_URL so the worker can verify
- *   physical bucket identity (bucketName -> bucketId) via Garage Admin API
- *   BOTH before starting a scan AND before publishing a new generation.
- * - Uses the exact same trusted Cluster ID resolver and S3 Endpoint allowlist
- *   as the WebUI server.
+ * Security invariants:
+ * - Always uses the single server-configured internal S3_API_ENDPOINT paired with
+ *   GARAGE_API_BASE_URL (per-bucket endpoint overrides are rejected so Admin API and
+ *   S3 API cannot point to different clusters).
+ * - Requires GARAGE_ADMIN_TOKEN and verifies via Garage Admin API (pre-build & pre-publish)
+ *   that:
+ *     1. (accessKeyId, bucketName) resolves to the exact configured physical bucketId.
+ *     2. The worker key has read permission on that bucket AND ONLY that single bucket
+ *        (preventing ABA alias-swap cross-bucket leakage during long scans; if the alias
+ *        is swapped to another bucket mid-scan, Garage S3 immediately denies access!).
+ * - Cooldown delays non-forced dirty rebuilds without dropping dirty.json events.
+ * - Exponential backoff applies to repeated failures, including restored failed force requests.
  *
  * Usage:
  *   node scripts/index-worker.mjs          # Run continuously
@@ -20,7 +26,6 @@ import {
   buildBucketIndexGeneration,
   cleanupOldGenerations,
   getSearchIndexRootDir,
-  isAllowedS3EndpointCore,
   isSearchIndexEnabled,
   loadIndexConfigFile,
   readBucketManifest,
@@ -32,67 +37,104 @@ import {
 const runOnce = process.argv.includes("--once");
 const BASE_BACKOFF_MS = Math.max(5_000, Number(process.env.SEARCH_INDEX_BACKOFF_BASE_SECONDS || 30) * 1000);
 const MAX_BACKOFF_MS = Math.max(BASE_BACKOFF_MS, Number(process.env.SEARCH_INDEX_BACKOFF_MAX_SECONDS || 1800) * 1000);
+const DIRTY_COOLDOWN_MS = Math.max(0, Number(process.env.SEARCH_INDEX_DIRTY_COOLDOWN_SECONDS || 60) * 1000);
 
-/** @type {Map<string, { failures: number, nextRetryAt: number }>} */
+/** @type {Map<string, { failures: number, nextRetryAt: number, lastFailedForceAt: string | null }>} */
 const failureBackoff = new Map();
 
-function shouldRebuildBucket(scope, bucketCfg, defaultIntervalSec, rootDir) {
-  const dirty = readDirtyMarker(scope, rootDir);
-  const backoff = failureBackoff.get(scope.bucketId);
+export function evaluateRebuildDecision(scope, bucketCfg, options) {
+  const {
+    defaultIntervalSec,
+    rootDir,
+    dirtyCooldownMs = DIRTY_COOLDOWN_MS,
+    nowMs = Date.now(),
+    backoffState = null,
+  } = options;
 
-  // Forced admin refresh bypasses failure backoff
-  if (dirty?.force) {
-    return { rebuild: true, reason: `forced dirty (${dirty.reason || "admin"})` };
+  const dirty = readDirtyMarker(scope, rootDir);
+  const manifest = readBucketManifest(scope, rootDir);
+
+  // A `force` dirty marker only bypasses failure backoff if it is strictly newer than
+  // the failed force attempt (prevents infinite rapid retry storm after a failed admin refresh).
+  const isNewForceRequest =
+    Boolean(dirty?.force) &&
+    (!backoffState?.lastFailedForceAt || dirty.requestedAt !== backoffState.lastFailedForceAt);
+
+  if (isNewForceRequest) {
+    return { rebuild: true, reason: `forced dirty (${dirty.reason || "admin"})`, dirty };
   }
 
-  if (backoff && Date.now() < backoff.nextRetryAt) {
-    const remainingSec = Math.ceil((backoff.nextRetryAt - Date.now()) / 1000);
-    return { rebuild: false, reason: `backoff (${remainingSec}s remaining)` };
+  if (backoffState && nowMs < backoffState.nextRetryAt) {
+    const remainingSec = Math.ceil((backoffState.nextRetryAt - nowMs) / 1000);
+    return { rebuild: false, reason: `backoff (${remainingSec}s remaining)`, dirty };
   }
 
   if (dirty) {
-    return { rebuild: true, reason: `dirty (${dirty.reason || "requested"})` };
+    // Delay (never drop) non-forced dirty rebuilds during cooldown after a recent build
+    if (!dirty.force && dirtyCooldownMs > 0 && manifest?.scanCompletedAt) {
+      const sinceBuildMs = nowMs - Date.parse(manifest.scanCompletedAt);
+      if (Number.isFinite(sinceBuildMs) && sinceBuildMs < dirtyCooldownMs) {
+        const waitSec = Math.ceil((dirtyCooldownMs - sinceBuildMs) / 1000);
+        return { rebuild: false, reason: `dirty cooldown (${waitSec}s remaining)`, dirty };
+      }
+    }
+    return { rebuild: true, reason: `dirty (${dirty.reason || "requested"})`, dirty };
   }
-  const manifest = readBucketManifest(scope, rootDir);
+
   if (!manifest || !manifest.scanCompletedAt) {
-    return { rebuild: true, reason: "initial build" };
+    return { rebuild: true, reason: "initial build", dirty: null };
   }
+
   const intervalSec = Math.max(
     60,
     Number(bucketCfg.refreshIntervalSeconds || defaultIntervalSec)
   );
-  const elapsedSec = (Date.now() - Date.parse(manifest.scanCompletedAt)) / 1000;
+  const elapsedSec = (nowMs - Date.parse(manifest.scanCompletedAt)) / 1000;
   if (!Number.isFinite(elapsedSec) || elapsedSec >= intervalSec) {
-    return { rebuild: true, reason: `scheduled refresh (${Math.round(elapsedSec)}s >= ${intervalSec}s)` };
+    return {
+      rebuild: true,
+      reason: `scheduled refresh (${Math.round(elapsedSec)}s >= ${intervalSec}s)`,
+      dirty: null,
+    };
   }
-  return { rebuild: false, reason: "fresh" };
+  return { rebuild: false, reason: "fresh", dirty: null };
 }
 
 function createWorkerS3Client(bucketCfg) {
-  const requestedEndpoint = bucketCfg.endpoint?.trim();
-  const endpoint = (requestedEndpoint || process.env.S3_API_ENDPOINT || "http://localhost:3900").replace(/\/+$/, "");
-
-  if (!isAllowedS3EndpointCore(endpoint)) {
-    throw new Error(`Untrusted S3 endpoint in worker config is not in server allowlist: ${endpoint}`);
+  // Reject per-bucket endpoint overrides to guarantee Admin API and S3 API belong to the same cluster
+  const serverEndpoint = (process.env.S3_API_ENDPOINT || "http://localhost:3900").trim().replace(/\/+$/, "");
+  if (bucketCfg.endpoint && bucketCfg.endpoint.trim()) {
+    const cfgOrigin = new URL(bucketCfg.endpoint.trim()).origin.toLowerCase();
+    const srvOrigin = new URL(serverEndpoint).origin.toLowerCase();
+    if (cfgOrigin !== srvOrigin) {
+      throw new Error(
+        `Per-bucket S3 endpoint override (${cfgOrigin}) is not allowed; worker must use server S3_API_ENDPOINT (${srvOrigin})`
+      );
+    }
   }
 
-  const region = bucketCfg.region || process.env.S3_API_REGION || "garage";
+  const region = process.env.S3_API_REGION || bucketCfg.region || "garage";
   return new S3Client({
     region,
-    endpoint,
+    endpoint: serverEndpoint,
     credentials: {
       accessKeyId: bucketCfg.accessKeyId,
       secretAccessKey: bucketCfg.secretAccessKey,
     },
     forcePathStyle: true,
+    maxAttempts: 2,
     requestChecksumCalculation: "WHEN_REQUIRED",
     responseChecksumValidation: "WHEN_REQUIRED",
   });
 }
 
 /**
- * Verifies via Garage Admin API that (accessKeyId, bucketName) resolves to the exact
- * configured physical bucketId and retains read permission.
+ * Verifies via Garage Admin API that:
+ * 1. (accessKeyId, bucketName) resolves to the exact configured physical bucketId.
+ * 2. The key has read permission on that bucket.
+ * 3. The key is strictly scoped to ONLY this single physical bucket (eliminates ABA alias-swap
+ *    cross-bucket leakage because Garage S3 will return 403 if the alias is ever swapped to
+ *    another bucket mid-scan).
  */
 async function verifyWorkerBucketIdentity({ adminBaseUrl, adminToken, bucketCfg, stage, signal }) {
   const resolved = await resolvePhysicalBucketIdCore({
@@ -117,6 +159,12 @@ async function verifyWorkerBucketIdentity({ adminBaseUrl, adminToken, bucketCfg,
   if (!resolved.permissions.read) {
     throw new Error(
       `[${stage}] Worker key ${bucketCfg.accessKeyId} does not have read permission on bucket ${bucketCfg.bucketId}`
+    );
+  }
+  const otherReadable = (resolved.readableBucketIds || []).filter((id) => id !== bucketCfg.bucketId);
+  if (otherReadable.length > 0) {
+    throw new Error(
+      `[${stage}] Worker key ${bucketCfg.accessKeyId} has read access to ${otherReadable.length} other bucket(s). Each indexed bucket must use a dedicated single-bucket read-only key to prevent ABA cross-bucket leakage.`
     );
   }
 }
@@ -152,7 +200,6 @@ async function runPass(abortController) {
   }
 
   const rootDir = getSearchIndexRootDir();
-  // Always use the exact same clusterId resolution logic as WebUI
   const clusterId = resolveTrustedClusterIdCore();
   const defaultIntervalSec = Math.max(
     60,
@@ -183,12 +230,16 @@ async function runPass(abortController) {
       const bucketCfg = enabledBuckets[idx++];
       const scope = { clusterId, bucketId: bucketCfg.bucketId };
 
-      // Clean up retired generations whose retiredAt + retentionMs has elapsed
       cleanupOldGenerations(scope, { rootDir, retentionMs: cursorTtlMs + 60_000 });
 
       const decision = runOnce
-        ? { rebuild: true, reason: "--once" }
-        : shouldRebuildBucket(scope, bucketCfg, defaultIntervalSec, rootDir);
+        ? { rebuild: true, reason: "--once", dirty: readDirtyMarker(scope, rootDir) }
+        : evaluateRebuildDecision(scope, bucketCfg, {
+            defaultIntervalSec,
+            rootDir,
+            dirtyCooldownMs: DIRTY_COOLDOWN_MS,
+            backoffState: failureBackoff.get(scope.bucketId) || null,
+          });
 
       if (!decision.rebuild) continue;
 
@@ -224,12 +275,17 @@ async function runPass(abortController) {
         }
       } catch (err) {
         hadFailure = true;
-        const prev = failureBackoff.get(scope.bucketId) || { failures: 0, nextRetryAt: 0 };
+        const prev = failureBackoff.get(scope.bucketId) || {
+          failures: 0,
+          nextRetryAt: 0,
+          lastFailedForceAt: null,
+        };
         const failures = prev.failures + 1;
         const backoffMs = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * Math.pow(2, failures - 1));
         failureBackoff.set(scope.bucketId, {
           failures,
           nextRetryAt: Date.now() + backoffMs,
+          lastFailedForceAt: decision.dirty?.force ? decision.dirty.requestedAt : prev.lastFailedForceAt,
         });
         console.error(
           `[index-worker] Failed to index bucket ${bucketCfg.bucketName} (attempt ${failures}, next retry in ${Math.round(backoffMs / 1000)}s):`,
@@ -273,13 +329,19 @@ async function main() {
     try {
       await delay(pollIntervalMs, undefined, { signal: abortController.signal });
     } catch {
-      // Aborted during sleep
       break;
     }
   }
 }
 
-main().catch((err) => {
-  console.error("[index-worker] Fatal error:", err?.message || String(err));
-  process.exit(1);
-});
+// Allow unit testing exported helpers without starting the daemon loop
+const isDirectRun =
+  process.argv[1] &&
+  (process.argv[1].endsWith("index-worker.mjs") || process.argv[1].endsWith("index-worker"));
+
+if (isDirectRun) {
+  main().catch((err) => {
+    console.error("[index-worker] Fatal error:", err?.message || String(err));
+    process.exit(1);
+  });
+}

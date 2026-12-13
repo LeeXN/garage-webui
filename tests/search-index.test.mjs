@@ -196,15 +196,15 @@ test("Lifecycle hardening: retiredAt cleanup (ignores old mtime), mid-build dirt
     const twoHoursAgo = new Date(Date.now() - 2 * 3600 * 1000);
     fs.utimesSync(gen1Path, twoHoursAgo, twoHoursAgo);
 
-    // 2. Write dirty marker before build, AND write a NEW dirty marker mid-build (race condition test!)
-    writeDirtyMarker(scope, "initial-dirty", rootDir, { force: true });
+    // 2. Write non-forced dirty marker before build, AND write a realistic non-forced dirty marker mid-build!
+    writeDirtyMarker(scope, "initial-dirty", rootDir, { force: false });
     let injectedMidBuildDirty = false;
     const midBuildClient = createMockS3Client(objects, {
       pageSize: 4,
       onCall: (callNum) => {
         if (callNum === 2 && !injectedMidBuildDirty) {
           injectedMidBuildDirty = true;
-          writeDirtyMarker(scope, "mid-build-upload", rootDir, { force: true });
+          writeDirtyMarker(scope, "mid-build-upload", rootDir, { force: false });
         }
       },
     });

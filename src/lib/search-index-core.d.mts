@@ -77,20 +77,24 @@ export function resolvePhysicalBucketIdCore(params: {
   bucketNameOrAlias: string;
   signal?: AbortSignal;
   timeoutMs?: number;
-}): Promise<{ bucketId: string; permissions: { read: boolean; write: boolean; owner: boolean } } | null>;
+}): Promise<{
+  bucketId: string;
+  permissions: { read: boolean; write: boolean; owner: boolean };
+  readableBucketIds: string[];
+} | null>;
 export function computePrefixUpperBound(prefix: string): string | null;
 export function escapeFts5LiteralPhrase(foldedQuery: string): string;
 export function isSearchIndexEnabled(env?: NodeJS.ProcessEnv): boolean;
 export function getSearchIndexRootDir(env?: NodeJS.ProcessEnv): string;
 export function getBucketIndexDir(scope: IndexScopeLike, rootDir?: string): string;
 export function readBucketManifest(scope: IndexScopeLike, rootDir?: string): BucketIndexManifest | null;
-export function readDirtyMarker(scope: IndexScopeLike, rootDir?: string): { requestedAt: string; reason: string; force?: boolean } | null;
+export function readDirtyMarker(scope: IndexScopeLike, rootDir?: string): { requestedAt: string; latestAt?: string; reason: string; force?: boolean } | null;
 export function writeDirtyMarker(
   scope: IndexScopeLike,
   reason?: string,
   rootDir?: string,
-  options?: { force?: boolean; cooldownMs?: number }
-): { requestedAt: string; reason: string; debounced: boolean };
+  options?: { force?: boolean }
+): { requestedAt: string; latestAt: string; reason: string; force: boolean; coalesced: boolean };
 export function clearDirtyMarker(scope: IndexScopeLike, rootDir?: string): void;
 export function isBucketConfiguredForIndex(bucketId: string, configPath?: string): boolean;
 export function checkAvailableDiskSpace(
