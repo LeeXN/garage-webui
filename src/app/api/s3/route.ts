@@ -39,6 +39,7 @@ import {
     markIndexDirtyForScope,
     searchIndexedObjectsAsync,
 } from "@/lib/search-index";
+import { mergeS3WebUploadCorsRules } from "@/lib/garage-v23";
 import { createDownloadTicket } from "@/lib/download-ticket";
 
 const PRIVATE_NO_STORE = {
@@ -826,22 +827,54 @@ export async function POST(req: NextRequest) {
             }
 
             case "configure-cors": {
+                let existingRules: {
+                    ID?: string;
+                    AllowedHeaders?: string[];
+                    AllowedMethods?: string[];
+                    AllowedOrigins?: string[];
+                    ExposeHeaders?: string[];
+                    MaxAgeSeconds?: number;
+                }[] = [];
+                try {
+                    const existing = await client.send(
+                        new GetBucketCorsCommand({ Bucket: params.bucket })
+                    );
+                    if (Array.isArray(existing.CORSRules)) {
+                        existingRules = existing.CORSRules;
+                    }
+                } catch (e: unknown) {
+                    const err = e as {
+                        name?: string;
+                        Code?: string;
+                        message?: string;
+                        $metadata?: { httpStatusCode?: number };
+                    };
+                    const isNoSuchBucket =
+                        err?.name === "NoSuchBucket" || err?.Code === "NoSuchBucket";
+                    const isNoSuchCors =
+                        !isNoSuchBucket &&
+                        (err?.name === "NoSuchCORSConfiguration" ||
+                            err?.Code === "NoSuchCORSConfiguration" ||
+                            (typeof err?.message === "string" &&
+                                err.message.includes("NoSuchCORSConfiguration")) ||
+                            err?.$metadata?.httpStatusCode === 404);
+                    if (!isNoSuchCors) {
+                        throw e;
+                    }
+                }
+
+                const mergedRules = mergeS3WebUploadCorsRules(
+                    existingRules,
+                    Array.isArray(params.origins) ? params.origins : ["*"]
+                );
                 const corsCmd = new PutBucketCorsCommand({
                     Bucket: params.bucket,
                     CORSConfiguration: {
-                        CORSRules: [
-                            {
-                                AllowedHeaders: ["*"],
-                                AllowedMethods: ["GET", "PUT", "POST", "DELETE", "HEAD"],
-                                AllowedOrigins: params.origins || ["*"],
-                                ExposeHeaders: ["ETag"],
-                                MaxAgeSeconds: 3000
-                            }
-                        ]
+                        CORSRules: mergedRules,
                     }
                 });
                 await client.send(corsCmd);
-                result = { success: true };
+                result = { success: true, rules: mergedRules };
                 break;
             }
 
@@ -853,8 +886,22 @@ export async function POST(req: NextRequest) {
                     const corsData = await client.send(getCorsCmd);
                     result = { rules: corsData.CORSRules };
                 } catch (e: unknown) {
-                    const err = e as { name?: string };
-                    if (err?.name === 'NoSuchCORSConfiguration') {
+                    const err = e as {
+                        name?: string;
+                        Code?: string;
+                        message?: string;
+                        $metadata?: { httpStatusCode?: number };
+                    };
+                    const isNoSuchBucket =
+                        err?.name === "NoSuchBucket" || err?.Code === "NoSuchBucket";
+                    const isNoSuchCors =
+                        !isNoSuchBucket &&
+                        (err?.name === "NoSuchCORSConfiguration" ||
+                            err?.Code === "NoSuchCORSConfiguration" ||
+                            (typeof err?.message === "string" &&
+                                err.message.includes("NoSuchCORSConfiguration")) ||
+                            err?.$metadata?.httpStatusCode === 404);
+                    if (isNoSuchCors) {
                         result = { rules: null };
                     } else {
                         throw e;

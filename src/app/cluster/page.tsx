@@ -1,6 +1,6 @@
 "use client"
 
-import { useClusterStatus, useClusterLayout, useApplyClusterLayout, useRevertClusterLayout, useConnectNode, useUpdateNodeRole } from "@/hooks/use-garage"
+import { useClusterStatus, useClusterLayout, useApplyClusterLayout, useConnectNode, useUpdateNodeRole, useNodeStatistics, type NodeStatistics } from "@/hooks/use-garage"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle, CardDescription, CardFooter } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
@@ -18,7 +18,7 @@ import {
 } from "@/components/ui/dialog"
 import { useState } from "react"
 import { toast } from "sonner"
-import { Server, Activity, Save, RotateCcw, Plus, Edit2, Trash2, Info } from "lucide-react"
+import { Server, Activity, Save, Plus, Edit2, Trash2, BarChart3 } from "lucide-react"
 import { formatCapacity } from "@/lib/utils"
 import {
   Tooltip,
@@ -30,6 +30,7 @@ import {
 export default function ClusterPage() {
   const { data: status } = useClusterStatus()
   const { data: layout, isLoading: isLayoutLoading } = useClusterLayout()
+  const { data: nodeStatsRes } = useNodeStatistics("*")
   const applyLayout = useApplyClusterLayout()
   const connectNode = useConnectNode()
   const updateNodeRole = useUpdateNodeRole()
@@ -39,6 +40,7 @@ export default function ClusterPage() {
   const [editZone, setEditZone] = useState("")
   const [editCapacity, setEditCapacity] = useState("")
   const [editTags, setEditTags] = useState("")
+  const [statsNodeId, setStatsNodeId] = useState<string | null>(null)
 
   const handleConnectNode = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -272,12 +274,17 @@ export default function ClusterPage() {
                 <TableHead>Capacity</TableHead>
                 <TableHead>Used</TableHead>
                 <TableHead>Available</TableHead>
+                <TableHead>Block Manager</TableHead>
                 <TableHead>Status</TableHead>
                 <TableHead className="text-right">Actions</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
-              {mergedNodes.map((node) => (
+              {mergedNodes.map((node) => {
+                const nodeStats: NodeStatistics | undefined = nodeStatsRes?.success?.[node.id]
+                const nodeStatsErr: string | undefined = nodeStatsRes?.error?.[node.id]
+                const bm = nodeStats?.blockManagerStats
+                return (
                 <TableRow key={node.id} className={node._status === 'modified' ? 'bg-yellow-500/10' : node._status === 'added' ? 'bg-green-500/10' : node._status === 'removed' ? 'bg-red-500/10 opacity-50' : ''}>
                   <TableCell className="font-mono text-xs">
                     {node.id.substring(0, 16)}...
@@ -306,6 +313,23 @@ export default function ClusterPage() {
                   <TableCell>{node.dataPartition ? formatCapacity(node.dataPartition.total - node.dataPartition.available) : "-"}</TableCell>
                   <TableCell>{node.dataPartition ? formatCapacity(node.dataPartition.available) : "-"}</TableCell>
                   <TableCell>
+                    {bm ? (
+                      <div className="text-xs space-y-0.5">
+                        <div>{bm.rcEntries.toLocaleString()} blocks</div>
+                        <div className="flex items-center gap-1 text-muted-foreground">
+                          <span>resync: {bm.resyncQueueLen}</span>
+                          {bm.resyncErrors > 0 && (
+                            <Badge variant="destructive" className="text-[10px] h-4 px-1">
+                              {bm.resyncErrors} err
+                            </Badge>
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      <span className="text-xs text-muted-foreground">-</span>
+                    )}
+                  </TableCell>
+                  <TableCell>
                     {node.isUp !== undefined && (
                         <Badge variant={node.isUp ? "default" : "destructive"}>
                             {node.isUp ? "Up" : "Down"}
@@ -314,6 +338,16 @@ export default function ClusterPage() {
                   </TableCell>
                   <TableCell className="text-right">
                     <div className="flex justify-end gap-2">
+                        {(nodeStats || nodeStatsErr) && (
+                            <Button
+                                variant="ghost"
+                                size="icon"
+                                title="View Node Statistics"
+                                onClick={() => setStatsNodeId(node.id)}
+                            >
+                                <BarChart3 className="h-4 w-4" />
+                            </Button>
+                        )}
                         <Button variant="ghost" size="icon" onClick={() => openEditDialog(node)}>
                             <Edit2 className="h-4 w-4" />
                         </Button>
@@ -325,7 +359,7 @@ export default function ClusterPage() {
                     </div>
                   </TableCell>
                 </TableRow>
-              ))}
+              )})}
             </TableBody>
           </Table>
         </CardContent>
@@ -362,6 +396,90 @@ export default function ClusterPage() {
                 <Button variant="outline" onClick={() => setEditingNode(null)}>Cancel</Button>
                 <Button onClick={handleUpdateNode}>Save Changes</Button>
             </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={!!statsNodeId} onOpenChange={(open) => !open && setStatsNodeId(null)}>
+        <DialogContent className="sm:max-w-[760px] max-h-[85vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>Node Statistics</DialogTitle>
+            <DialogDescription className="font-mono text-xs break-all">
+              Node {statsNodeId}
+            </DialogDescription>
+          </DialogHeader>
+          {(() => {
+            const selectedStats = statsNodeId ? nodeStatsRes?.success?.[statsNodeId] : undefined
+            const selectedErr = statsNodeId ? nodeStatsRes?.error?.[statsNodeId] : undefined
+            if (!selectedStats) {
+              return (
+                <div className="text-sm text-muted-foreground">
+                  {selectedErr
+                    ? `Failed to query node statistics: ${selectedErr}`
+                    : "Statistics unavailable for this node."}
+                </div>
+              )
+            }
+            const bm = selectedStats.blockManagerStats
+            const tables = selectedStats.tableStats
+            return (
+              <div className="space-y-4 py-2">
+                {bm && (
+                  <div className="grid grid-cols-3 gap-3">
+                    <div className="rounded-md border p-3">
+                      <div className="text-xs text-muted-foreground">RC Entries (Blocks)</div>
+                      <div className="text-xl font-bold">{bm.rcEntries.toLocaleString()}</div>
+                    </div>
+                    <div className="rounded-md border p-3">
+                      <div className="text-xs text-muted-foreground">Resync Queue</div>
+                      <div className="text-xl font-bold">{bm.resyncQueueLen.toLocaleString()}</div>
+                    </div>
+                    <div className="rounded-md border p-3">
+                      <div className="text-xs text-muted-foreground">Resync Errors</div>
+                      <div className={`text-xl font-bold ${bm.resyncErrors > 0 ? "text-destructive" : ""}`}>
+                        {bm.resyncErrors.toLocaleString()}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {tables && tables.length > 0 ? (
+                  <div className="rounded-md border">
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>Table</TableHead>
+                          <TableHead className="text-right">Items</TableHead>
+                          <TableHead className="text-right">Merkle Items</TableHead>
+                          <TableHead className="text-right">Merkle Queue</TableHead>
+                          <TableHead className="text-right">Insert Queue</TableHead>
+                          <TableHead className="text-right">GC Queue</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {tables.map((t) => (
+                          <TableRow key={t.tableName}>
+                            <TableCell className="font-mono text-xs">{t.tableName}</TableCell>
+                            <TableCell className="text-right font-mono text-xs">{t.items.toLocaleString()}</TableCell>
+                            <TableCell className="text-right font-mono text-xs">{t.merkleItems.toLocaleString()}</TableCell>
+                            <TableCell className="text-right font-mono text-xs">{t.merkleQueueLen.toLocaleString()}</TableCell>
+                            <TableCell className="text-right font-mono text-xs">{t.insertQueueLen.toLocaleString()}</TableCell>
+                            <TableCell className="text-right font-mono text-xs">{t.gcQueueLen.toLocaleString()}</TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </div>
+                ) : (
+                  <pre className="text-xs font-mono bg-muted p-3 rounded overflow-x-auto whitespace-pre-wrap">
+                    {selectedStats.freeform}
+                  </pre>
+                )}
+              </div>
+            )
+          })()}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setStatsNodeId(null)}>Close</Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
 

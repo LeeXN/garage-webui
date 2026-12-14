@@ -1,22 +1,23 @@
 "use client"
 
-import { useBucketInfo, useUpdateBucket, useAddBucketAlias, useRemoveBucketAlias, useAllowBucketKey, useDenyBucketKey, useKeys } from "@/hooks/use-garage"
+import { useBucketInfo, useSelfNodeInfo, useUpdateBucket, useAddBucketAlias, useRemoveBucketAlias, useAllowBucketKey, useDenyBucketKey, useKeys } from "@/hooks/use-garage"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { Switch } from "@/components/ui/switch"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { useState, useEffect } from "react"
 import { useParams } from "next/navigation"
 import { toast } from "sonner"
-import { Trash2, Plus, Save, Edit2, Copy } from "lucide-react"
+import { Trash2, Plus, Save } from "lucide-react"
 import { formatBytes } from "@/lib/utils"
-import { config } from "@/config"
 import { useAuth } from "@/lib/auth-context"
 import { BucketCorsSettings } from "@/components/bucket-cors-settings"
+import { AdminBucketCorsCard } from "@/components/admin-bucket-cors-card"
+import { AdminBucketLifecycleCard } from "@/components/admin-bucket-lifecycle-card"
+import { AdminBucketWebsiteCard } from "@/components/admin-bucket-website-card"
+import { detectGarageAdminCapabilities } from "@/lib/garage-v23"
 
 export default function BucketSettingsPage() {
   const { mode, s3Credentials } = useAuth()
@@ -132,6 +133,7 @@ function S3BucketSettings({ bucketName, s3Credentials }: { bucketName: string, s
 
 function AdminBucketSettings({ bucketIdOrAlias }: { bucketIdOrAlias: string }) {
   const { data: bucket, isLoading } = useBucketInfo(bucketIdOrAlias)
+  const { data: selfNode } = useSelfNodeInfo()
   const updateBucket = useUpdateBucket()
   const addAlias = useAddBucketAlias()
   const removeAlias = useRemoveBucketAlias()
@@ -161,19 +163,18 @@ function AdminBucketSettings({ bucketIdOrAlias }: { bucketIdOrAlias: string }) {
   }
 
   const [newAlias, setNewAlias] = useState("")
-  const [newKeyId, setNewKeyId] = useState("")
-  const [newKeyPerms, setNewKeyPerms] = useState({ read: true, write: false, owner: false })
   
   // Quotas state
   const [maxSizeValue, setMaxSizeValue] = useState<string>("")
   const [maxSizeUnit, setMaxSizeUnit] = useState<string>("GB")
-  
-  // Edit Key Dialog
-  const [editingKey, setEditingKey] = useState<any>(null)
-  const [editKeyPerms, setEditKeyPerms] = useState({ read: false, write: false, owner: false })
 
   if (isLoading) return <div>Loading...</div>
   if (!bucket) return <div>Bucket not found</div>
+
+  const capabilities = detectGarageAdminCapabilities({
+    selfNodeVersion: selfNode?.garageVersion,
+    bucket,
+  })
 
   const handleUpdateQuotas = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -200,18 +201,6 @@ function AdminBucketSettings({ bucketIdOrAlias }: { bucketIdOrAlias: string }) {
       toast.success("Quotas updated")
     } catch (error: any) {
       toast.error(error.message || "Failed to update quotas")
-    }
-  }
-
-  const handleWebsiteToggle = async (checked: boolean) => {
-    try {
-      await updateBucket.mutateAsync({
-        id: bucket.id,
-        websiteAccess: checked ? { enabled: true, indexDocument: "index.html", errorDocument: "error.html" } : { enabled: false, indexDocument: undefined, errorDocument: undefined }
-      })
-      toast.success(`Website access ${checked ? 'enabled' : 'disabled'}`)
-    } catch (error: any) {
-      toast.error(error.message || "Failed to update website access")
     }
   }
 
@@ -265,70 +254,10 @@ function AdminBucketSettings({ bucketIdOrAlias }: { bucketIdOrAlias: string }) {
       
       <div className="grid gap-6 md:grid-cols-2">
         <div className="space-y-6">
-            <Card>
-              <CardHeader>
-                <CardTitle>General</CardTitle>
-              </CardHeader>
-              <CardContent className="space-y-4">
-                <div className="flex items-center justify-between">
-                  <Label htmlFor="website-access">Website Access</Label>
-                  <Switch 
-                    id="website-access" 
-                    checked={bucket.websiteAccess}
-                    onCheckedChange={handleWebsiteToggle}
-                  />
-                </div>
-                <div className="space-y-2">
-                  <Label>Bucket ID</Label>
-                  <div className="font-mono text-sm bg-muted p-2 rounded">{bucket.id}</div>
-                </div>
-                {bucket.websiteAccess && (
-                  <div className="space-y-2">
-                    <Label>Website URL</Label>
-                    <div className="font-mono text-sm bg-muted p-2 rounded flex items-center justify-between">
-                      <span className="truncate mr-2">http://{bucket.globalAliases?.[0] || bucket.id}{config.garageWebsiteDomain}</span>
-                      <Button 
-                        variant="ghost" 
-                        size="icon"
-                        className="h-6 w-6 shrink-0"
-                        onClick={async () => {
-                          const url = `http://${bucket.globalAliases?.[0] || bucket.id}${config.garageWebsiteDomain}`;
-                          try {
-                            if (navigator.clipboard && navigator.clipboard.writeText) {
-                                await navigator.clipboard.writeText(url);
-                                toast.success("URL copied to clipboard");
-                            } else {
-                                throw new Error("Clipboard API not available");
-                            }
-                          } catch (err) {
-                            // Fallback for non-secure contexts
-                            const textArea = document.createElement("textarea");
-                            textArea.value = url;
-                            textArea.style.position = "fixed";
-                            textArea.style.left = "-9999px";
-                            document.body.appendChild(textArea);
-                            textArea.focus();
-                            textArea.select();
-                            try {
-                                document.execCommand('copy');
-                                toast.success("URL copied to clipboard");
-                            } catch (e) {
-                                toast.error("Failed to copy URL");
-                            }
-                            document.body.removeChild(textArea);
-                          }
-                        }}
-                      >
-                        <Copy className="h-3 w-3" />
-                      </Button>
-                    </div>
-                    <p className="text-xs text-muted-foreground">
-                      Configured domain: <code>{config.garageWebsiteDomain}</code>
-                    </p>
-                  </div>
-                )}
-              </CardContent>
-            </Card>
+            <AdminBucketWebsiteCard
+              bucket={bucket}
+              supportsRoutingRules={capabilities.supportsWebsiteRoutingRules}
+            />
 
             <Card>
               <CardHeader>
@@ -380,14 +309,23 @@ function AdminBucketSettings({ bucketIdOrAlias }: { bucketIdOrAlias: string }) {
         </div>
 
         <div className="space-y-6">
-            <BucketCorsSettings 
-                bucketName={bucket.globalAliases?.[0] || bucket.id} 
+            {capabilities.supportsAdminCors ? (
+              <AdminBucketCorsCard bucket={bucket} />
+            ) : (
+              <BucketCorsSettings
+                bucketName={bucket.globalAliases?.[0] || bucket.id}
                 initialS3Config={s3Config}
                 onConfigChange={handleS3ConfigChange}
                 keyName={keyName}
-            />
+              />
+            )}
         </div>
       </div>
+
+      <AdminBucketLifecycleCard
+        bucket={bucket}
+        supported={capabilities.supportsAdminLifecycle}
+      />
 
       <Card>
         <CardHeader>

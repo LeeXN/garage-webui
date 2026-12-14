@@ -2,6 +2,7 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { garageFetch, garageFetchText } from "@/lib/api-client";
 import { useState, useEffect } from "react";
 import { useAuth } from "@/lib/auth-context";
+import { isGarageV21OrV22 } from "@/lib/garage-v23";
 
 function useGarageToken() {
   const { adminToken } = useAuth();
@@ -39,8 +40,50 @@ export interface HealthStatus {
   connectedNodes: number;
   storageUsed: number;
   partitions: number;
+  items: number | null;
+  bucketCount: number | null;
+  totalObjectBytes?: number | null;
+  dataAvail?: number | null;
+  metadataAvail?: number | null;
+  incompleteAvailInfo?: boolean | null;
+  statsSource?: "v2.3" | "fallback" | "unavailable";
+  statsStale?: boolean;
+}
+
+export interface ClusterStatistics {
+  freeform: string;
+  bucketCount?: number | null;
+  totalObjectCount?: number | null;
+  totalObjectBytes?: number | null;
+  dataAvail?: number | null;
+  metadataAvail?: number | null;
+  incompleteAvailInfo?: boolean | null;
+}
+
+export interface NodeBlockManagerStats {
+  rcEntries: number;
+  resyncQueueLen: number;
+  resyncErrors: number;
+}
+
+export interface NodeTableStats {
+  tableName: string;
   items: number;
-  bucketCount: number;
+  merkleItems: number;
+  merkleQueueLen: number;
+  insertQueueLen: number;
+  gcQueueLen: number;
+}
+
+export interface NodeStatistics {
+  freeform: string;
+  blockManagerStats?: NodeBlockManagerStats | null;
+  tableStats?: NodeTableStats[] | null;
+}
+
+export interface MultiResponse<T> {
+  success: Record<string, T>;
+  error: Record<string, string>;
 }
 
 export function useClusterStatus(refetchInterval: number = 0) {
@@ -104,7 +147,7 @@ export function useClusterStatus(refetchInterval: number = 0) {
 
                 return {
                     id: n.id,
-                    hostname: n.hostname,
+                    hostname: n.hostname || detailedInfo?.hostname || "",
                     addr: n.addr,
                     isUp: n.isUp,
                     zone: n.role?.zone || "",
@@ -133,71 +176,153 @@ export function useClusterStatus(refetchInterval: number = 0) {
   });
 }
 
+export interface LocalNodeInfo {
+  nodeId: string;
+  hostname?: string | null;
+  garageVersion: string;
+  garageFeatures?: string[] | null;
+  rustVersion: string;
+  dbEngine: string;
+}
+
+export function useSelfNodeInfo() {
+  const token = useGarageToken();
+  return useQuery<LocalNodeInfo | null>({
+    queryKey: ["self-node-info"],
+    queryFn: async () => {
+      const res = await garageFetch<MultiResponse<LocalNodeInfo>>("/v2/GetNodeInfo?node=self");
+      const entries = Object.values(res?.success || {});
+      return entries[0] || null;
+    },
+    enabled: !!token,
+    staleTime: 60_000,
+    retry: false,
+  });
+}
+
 export function useClusterHealth(refetchInterval: number = 0) {
   const token = useGarageToken();
-  return useQuery({
+  const queryClient = useQueryClient();
+  return useQuery<HealthStatus>({
     queryKey: ["health"],
     queryFn: async () => {
+      const previous = queryClient.getQueryData<HealthStatus>(["health"]);
       let connectedNodes = 0;
       let knownNodes = 0;
       let storageUsed = 0;
-      let items = 0;
+      let items: number | null = null;
       let partitions = 0;
-      let bucketCount = 0;
+      let bucketCount: number | null = null;
+      let totalObjectBytes: number | null = null;
+      let dataAvail: number | null = null;
+      let metadataAvail: number | null = null;
+      let incompleteAvailInfo: boolean | null = null;
+      let statsSource: "v2.3" | "fallback" | "unavailable" = "unavailable";
+      let statsStale = false;
       let status: "healthy" | "degraded" | "unavailable" = "unavailable";
 
-      // Use standard API v2 calls instead of metrics for Dashboard
       try {
-          // 1. Get Cluster Status for nodes
-          const statusRes = await garageFetch<any>("/v2/GetClusterStatus");
+          // 1. Fetch Cluster Status, Layout, responding Admin node info (`node=self`), and Cluster Statistics
+          const [statusRes, layoutRes, statsRes, selfNodeRes] = await Promise.all([
+            garageFetch<any>("/v2/GetClusterStatus"),
+            garageFetch<ClusterLayout>("/v2/GetClusterLayout").catch((layoutErr) => {
+              console.warn("Failed to fetch layout for partition count:", layoutErr);
+              return null;
+            }),
+            garageFetch<ClusterStatistics>("/v2/GetClusterStatistics").catch((statsErr) => {
+              console.warn("Failed to fetch cluster statistics:", statsErr);
+              return null;
+            }),
+            garageFetch<MultiResponse<LocalNodeInfo>>("/v2/GetNodeInfo?node=self").catch(() => null),
+          ]);
+
           knownNodes = statusRes.nodes.length;
           connectedNodes = statusRes.nodes.filter((n: any) => n.isUp).length;
           
           status = connectedNodes === knownNodes && knownNodes > 0 ? "healthy" : 
                    connectedNodes > 0 ? "degraded" : "unavailable";
 
-          // 2. Get Layout for partitions
-          try {
-             const layout = await garageFetch<ClusterLayout>("/v2/GetClusterLayout");
-             if (layout && layout.roles) {
-                 partitions = layout.roles.reduce((acc, role) => acc + (role.storedPartitions || 0), 0);
-             }
-          } catch (layoutErr) {
-             console.warn("Failed to fetch layout for partition count:", layoutErr);
+          if (layoutRes && layoutRes.roles) {
+              partitions = layoutRes.roles.reduce((acc, role) => acc + (role.storedPartitions || 0), 0);
           }
 
-          // 3. Get Buckets for storage/items
-          // Note: This iterates all buckets, which might be slower than metrics for large clusters,
-          // but avoids the need for metrics token/endpoint on the main dashboard.
-          try {
-            const buckets = await garageFetch<any[]>("/v2/ListBuckets");
-            bucketCount = buckets.length;
-            
-            // Fetch bucket info in chunks to avoid overwhelming the browser/network
-            const chunks = [];
-            const chunkSize = 5;
-            for (let i = 0; i < buckets.length; i += chunkSize) {
-                chunks.push(buckets.slice(i, i + chunkSize));
+          const selfNodeVersion = Object.values(selfNodeRes?.success || {})[0]?.garageVersion ?? null;
+          const isConfirmedLegacyV21OrV22 = isGarageV21OrV22(selfNodeVersion);
+
+          // 2. Use Garage v2.3+ structured cluster statistics when available
+          const hasStructuredStats =
+            statsRes != null &&
+            (typeof statsRes.bucketCount === "number" ||
+              typeof statsRes.totalObjectCount === "number" ||
+              typeof statsRes.dataAvail === "number" ||
+              typeof statsRes.metadataAvail === "number");
+
+          if (hasStructuredStats && statsRes) {
+            bucketCount = typeof statsRes.bucketCount === "number" ? statsRes.bucketCount : null;
+            items = typeof statsRes.totalObjectCount === "number" ? statsRes.totalObjectCount : null;
+            totalObjectBytes =
+              typeof statsRes.totalObjectBytes === "number" ? statsRes.totalObjectBytes : null;
+            storageUsed = totalObjectBytes ?? 0;
+            dataAvail = typeof statsRes.dataAvail === "number" ? statsRes.dataAvail : null;
+            metadataAvail =
+              typeof statsRes.metadataAvail === "number" ? statsRes.metadataAvail : null;
+            incompleteAvailInfo =
+              typeof statsRes.incompleteAvailInfo === "boolean"
+                ? statsRes.incompleteAvailInfo
+                : null;
+            statsSource = "v2.3";
+          } else if (isConfirmedLegacyV21OrV22) {
+            // ONLY run the legacy ListBuckets + per-bucket GetBucketInfo loop when the responding
+            // Admin API node is explicitly confirmed to be Garage v2.1.x / v2.2.x.
+            try {
+              const buckets = await garageFetch<any[]>("/v2/ListBuckets");
+              bucketCount = buckets.length;
+              let accBytes = 0;
+              let accItems = 0;
+              
+              const chunks = [];
+              const chunkSize = 5;
+              for (let i = 0; i < buckets.length; i += chunkSize) {
+                  chunks.push(buckets.slice(i, i + chunkSize));
+              }
+              
+              for (const chunk of chunks) {
+                  await Promise.all(chunk.map(async (b: any) => {
+                      try {
+                          const info = await garageFetch<any>(`/v2/GetBucketInfo?id=${b.id}`);
+                          accBytes += (info.bytes || 0);
+                          accItems += (info.objects || 0);
+                      } catch (err) {
+                          console.warn(`Failed to fetch info for bucket ${b.id}`, err);
+                      }
+                  }));
+              }
+              storageUsed = accBytes;
+              items = accItems;
+              totalObjectBytes = accBytes;
+              statsSource = "fallback";
+            } catch (bucketErr) {
+              console.error("Failed to fetch buckets for stats:", bucketErr);
+              statsStale = true;
             }
-            
-            for (const chunk of chunks) {
-                await Promise.all(chunk.map(async (b: any) => {
-                    try {
-                        const info = await garageFetch<any>(`/v2/GetBucketInfo?id=${b.id}`);
-                        storageUsed += (info.bytes || 0);
-                        items += (info.objects || 0);
-                    } catch (err) {
-                        console.warn(`Failed to fetch info for bucket ${b.id}`, err);
-                    }
-                }));
-            }
-          } catch (bucketErr) {
-            console.error("Failed to fetch buckets for stats:", bucketErr);
+          } else {
+            // Responding node is v2.3+ (with failed/incomplete stats) or version is unknown:
+            // never trigger an N+1 storm; preserve previous cached stats and mark stale.
+            statsStale = true;
+            statsSource = previous?.statsSource || "unavailable";
+            bucketCount = previous?.bucketCount ?? null;
+            items = previous?.items ?? null;
+            totalObjectBytes = previous?.totalObjectBytes ?? null;
+            storageUsed = previous?.storageUsed ?? 0;
+            dataAvail = previous?.dataAvail ?? null;
+            metadataAvail = previous?.metadataAvail ?? null;
+            incompleteAvailInfo = true;
           }
 
       } catch (e) {
         console.error("Failed to fetch cluster health via API:", e);
         status = "unavailable";
+        statsStale = true;
       }
 
       return {
@@ -207,9 +332,29 @@ export function useClusterHealth(refetchInterval: number = 0) {
         storageUsed,
         partitions,
         items,
-        bucketCount
+        bucketCount,
+        totalObjectBytes,
+        dataAvail,
+        metadataAvail,
+        incompleteAvailInfo,
+        statsSource,
+        statsStale,
       };
     },
+    refetchInterval,
+    enabled: !!token,
+    retry: false,
+  });
+}
+
+export function useNodeStatistics(node: string = "*", refetchInterval: number = 0) {
+  const token = useGarageToken();
+  return useQuery<MultiResponse<NodeStatistics>>({
+    queryKey: ["node-statistics", node],
+    queryFn: () =>
+      garageFetch<MultiResponse<NodeStatistics>>(
+        `/v2/GetNodeStatistics?node=${encodeURIComponent(node)}`
+      ),
     refetchInterval,
     enabled: !!token,
     retry: false,
@@ -230,8 +375,68 @@ export interface Bucket {
   };
 }
 
+export interface CorsRule {
+  ID?: string | null;
+  AllowedOrigin: string[];
+  AllowedMethod: string[];
+  AllowedHeader?: string[];
+  ExposeHeader?: string[];
+  MaxAgeSeconds?: number | null;
+}
+
+export interface LifecycleFilter {
+  Prefix?: string | null;
+  ObjectSizeGreaterThan?: number | null;
+  ObjectSizeLessThan?: number | null;
+  And?: LifecycleFilter | null;
+}
+
+export interface LifecycleExpiration {
+  Date?: string | null;
+  Days?: number | null;
+}
+
+export interface LifecycleAbortIncompleteMpu {
+  DaysAfterInitiation: number;
+}
+
+export interface LifecycleRule {
+  ID?: string | null;
+  Status: "Enabled" | "Disabled" | string;
+  Filter?: LifecycleFilter | null;
+  Expiration?: LifecycleExpiration | null;
+  AbortIncompleteMultipartUpload?: LifecycleAbortIncompleteMpu | null;
+}
+
+export interface WebsiteCondition {
+  HttpErrorCodeReturnedEquals?: number | null;
+  KeyPrefixEquals?: string | null;
+}
+
+export interface WebsiteRedirect {
+  HostName?: string | null;
+  HttpRedirectCode?: number | null;
+  Protocol?: string | null;
+  ReplaceKeyPrefixWith?: string | null;
+  ReplaceKeyWith?: string | null;
+}
+
+export interface WebsiteRoutingRule {
+  Condition?: WebsiteCondition | null;
+  Redirect: WebsiteRedirect;
+}
+
+export interface WebsiteConfig {
+  indexDocument: string;
+  errorDocument?: string | null;
+  routingRules?: WebsiteRoutingRule[] | null;
+}
+
 export interface BucketInfo extends Bucket {
   websiteAccess: boolean;
+  websiteConfig?: WebsiteConfig | null;
+  corsRules?: CorsRule[] | null;
+  lifecycleRules?: LifecycleRule[] | null;
   quotas: {
     maxSize: number | null;
     maxObjects: number | null;
@@ -331,19 +536,48 @@ export function useDeleteBucket() {
   });
 }
 
+export interface UpdateBucketVariables {
+  id: string;
+  websiteAccess?: {
+    enabled: boolean;
+    indexDocument?: string | null;
+    errorDocument?: string | null;
+    routingRules?: WebsiteRoutingRule[] | null;
+  };
+  quotas?: {
+    maxSize?: number | null;
+    maxObjects?: number | null;
+  };
+  corsRules?: CorsRule[] | null;
+  lifecycleRules?: LifecycleRule[] | null;
+}
+
 export function useUpdateBucket() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (data: { id: string, websiteAccess?: { enabled: boolean, indexDocument?: string, errorDocument?: string }, quotas?: { maxSize?: number | null, maxObjects?: number | null } }) => 
-      garageFetch(`/v2/UpdateBucket?id=${data.id}`, {
+    mutationFn: (data: UpdateBucketVariables) => {
+      const body: Record<string, unknown> = {};
+      if (data.websiteAccess !== undefined) body.websiteAccess = data.websiteAccess;
+      if (data.quotas !== undefined) body.quotas = data.quotas;
+      if (data.corsRules !== undefined) body.corsRules = data.corsRules;
+      if (data.lifecycleRules !== undefined) body.lifecycleRules = data.lifecycleRules;
+      return garageFetch<BucketInfo>(`/v2/UpdateBucket?id=${encodeURIComponent(data.id)}`, {
         method: "POST",
-        body: JSON.stringify({
-          websiteAccess: data.websiteAccess,
-          quotas: data.quotas
-        }),
-      }),
-    onSuccess: (_, variables) => {
-      queryClient.invalidateQueries({ queryKey: ["bucket", variables.id] });
+        body: JSON.stringify(body),
+      });
+    },
+    onSuccess: async (updated) => {
+      if (updated && updated.id) {
+        queryClient.setQueriesData<BucketInfo>(
+          { queryKey: ["bucket"] },
+          (prev) => (prev && prev.id === updated.id ? updated : prev)
+        );
+      }
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["bucket"] }),
+        queryClient.invalidateQueries({ queryKey: ["buckets"] }),
+        queryClient.invalidateQueries({ queryKey: ["cors"] }),
+      ]);
     },
   });
 }
@@ -625,8 +859,12 @@ export function useConfigureCors() {
       }
       return res.json();
     },
-    onSuccess: (_, variables) => {
-      queryClient.invalidateQueries({ queryKey: ["cors", variables.bucket] });
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["cors"] }),
+        queryClient.invalidateQueries({ queryKey: ["bucket"] }),
+        queryClient.invalidateQueries({ queryKey: ["buckets"] }),
+      ]);
     },
   });
 }

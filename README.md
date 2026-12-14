@@ -2,11 +2,18 @@
 
 A modern, feature-rich Web UI for [Garage S3](https://garagehq.deuxfleurs.fr/), built with Next.js.
 
-> **Compatibility Note:**
->
-> Currently, we support **[Garage v2.1.0](https://git.deuxfleurs.fr/Deuxfleurs/garage/releases/tag/v2.1.0)**.
->
-> The `main` branch will always track the latest stable version of Garage. Historical versions will be preserved via git tags, like `v2.1.0-20251211`.
+## Garage Version Compatibility & Branches
+
+Because Garage evolves its Admin API across minor and major releases, **`main` always tracks the latest supported Garage release**, while each Garage API generation is preserved on a dedicated maintenance branch (`garage-v*`) and release tags (`v<garage-version>-YYYYMMDD`):
+
+| Garage Version | Recommended Branch | Release Tag(s) | Admin API & Feature Notes |
+|----------------|--------------------|----------------|---------------------------|
+| **v2.3.x** *(Latest supported)* | `main` *(maintenance branch `garage-v2.3` created on release)* | *(pending release)* | Admin API CORS & Lifecycle rules (with expiration deletion confirmation), Website routing rules, structured `GetClusterStatistics`, structured `GetNodeStatistics` (block manager & table stats). Backward-compatible with v2.1/v2.2. |
+| **v2.1.x – v2.2.x** | `garage-v2.1` | `v2.1.0-20261214` | Garage `v2.2.0` has no Admin API v2 schema changes vs `v2.1.0`; includes recursive object search & optional SQLite FTS5 indexing. |
+| **v2.1.0** *(Legacy tag)* | `garage-v2.1` | `v2.1.0-20251211` | Initial Garage `v2.1.0` WebUI release (prior to recursive object search). |
+| **v2.4.x / v2.5.x–v2.6.x / v3.0.x** | *(Tracked via Issues [#3](https://github.com/LeeXN/garage-webui/issues/3), [#4](https://github.com/LeeXN/garage-webui/issues/4), [#5](https://github.com/LeeXN/garage-webui/issues/5))* | — | Upcoming dedicated adaptation branches (`garage-v2.4`, `garage-v2.5`, `garage-v3.0`). |
+
+> Maintenance branches (`garage-v*`) receive essential bug fixes and security fixes without backporting newer Garage API features. If you run a pinned Garage version in production, checkout the matching `garage-v*` branch or pull the matching release tag.
 
 
 ## Quick Start

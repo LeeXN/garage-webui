@@ -21,7 +21,7 @@ interface BucketCorsSettingsProps {
 export function BucketCorsSettings({ bucketName, initialS3Config, onConfigChange, showConnectButton = true, keyName }: BucketCorsSettingsProps) {
   const [s3Config, setS3Config] = useState<any>(initialS3Config)
   const [isConfigOpen, setIsConfigOpen] = useState(false)
-  const [allowAllOrigins, setAllowAllOrigins] = useState(true)
+  const [allowAllOrigins, setAllowAllOrigins] = useState(false)
   
   const configureCors = useConfigureCors()
   const { data: corsData, isLoading: isCorsLoading } = useGetCors(bucketName, s3Config)
