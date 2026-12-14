@@ -18,7 +18,8 @@ import { toast } from "sonner"
 import type { S3Credentials } from "@/lib/auth-context"
 import {
   MAX_OBJECT_TAGS,
-  normalizeObjectTagsInput,
+  codePointLength,
+  executeVerifiedObjectTagsSave,
   type S3ObjectTag,
 } from "@/lib/garage-v30"
 
@@ -41,13 +42,21 @@ export function S3ObjectTagsDialog({
 }: S3ObjectTagsDialogProps) {
   const [tags, setTags] = useState<S3ObjectTag[]>([])
   const [loading, setLoading] = useState(false)
-  const [saving, setSaving] = useState(false)
+  const [isVerifying, setIsVerifying] = useState(false)
+  const [isWriting, setIsWriting] = useState(false)
   const [unsupported, setUnsupported] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [tagKey, setTagKey] = useState("")
   const [tagValue, setTagValue] = useState("")
 
+  const verifyAbortRef = useRef<AbortController | null>(null)
   const writeInFlightRef = useRef(false)
+
+  useEffect(() => {
+    return () => {
+      verifyAbortRef.current?.abort()
+    }
+  }, [])
 
   useEffect(() => {
     if (!open || !objectKey || !config) {
@@ -100,68 +109,133 @@ export function S3ObjectTagsDialog({
     }
   }, [open, objectKey, bucketName, config])
 
-  const persistTags = async (nextTags: S3ObjectTag[], successMsg: string): Promise<boolean> => {
-    if (!config || !objectKey || writeInFlightRef.current) return false
-    const validated = normalizeObjectTagsInput(nextTags)
-    if (!validated.ok) {
-      toast.error(validated.error)
-      return false
-    }
+  const isBusy = isVerifying || isWriting
 
-    writeInFlightRef.current = true
-    setSaving(true)
+  const persistTags = async (nextTags: S3ObjectTag[], successMsg: string): Promise<boolean> => {
+    if (!config || !objectKey || verifyAbortRef.current || writeInFlightRef.current) return false
+
+    const baselineSnapshot = tags.map((t) => ({ Key: t.Key, Value: t.Value }))
+    const controller = new AbortController()
+    verifyAbortRef.current = controller
+    setIsVerifying(true)
+
     try {
-      const action = validated.tags.length === 0 ? "deleteObjectTagging" : "putObjectTagging"
-      const res = await fetch("/api/s3", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action,
-          config,
-          params:
-            action === "deleteObjectTagging"
-              ? { bucket: bucketName, key: objectKey }
-              : { bucket: bucketName, key: objectKey, tags: validated.tags },
-        }),
+      const outcome = await executeVerifiedObjectTagsSave({
+        baselineTags: baselineSnapshot,
+        nextTags,
+        signal: controller.signal,
+        fetchLatestTags: async (signal) => {
+          const res = await fetch("/api/s3", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              action: "getObjectTagging",
+              config,
+              params: { bucket: bucketName, key: objectKey },
+            }),
+            signal,
+          })
+          const data = await res.json().catch(() => ({}))
+          if (res.status === 501 || data?.code === "NOT_IMPLEMENTED") {
+            return { unsupported: true }
+          }
+          if (!res.ok) {
+            throw new Error(data?.error || `Failed to verify object tags (${res.status})`)
+          }
+          return {
+            unsupported: false,
+            tags: Array.isArray(data?.tags) ? data.tags : [],
+          }
+        },
+        saveTags: async (validatedTags) => {
+          writeInFlightRef.current = true
+          setIsWriting(true)
+          setIsVerifying(false)
+          const action = validatedTags.length === 0 ? "deleteObjectTagging" : "putObjectTagging"
+          const res = await fetch("/api/s3", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              action,
+              config,
+              params:
+                action === "deleteObjectTagging"
+                  ? { bucket: bucketName, key: objectKey }
+                  : { bucket: bucketName, key: objectKey, tags: validatedTags },
+            }),
+          })
+          const data = await res.json().catch(() => ({}))
+          if (res.status === 501 || data?.code === "NOT_IMPLEMENTED") {
+            return { unsupported: true }
+          }
+          if (!res.ok) {
+            throw new Error(data?.error || `Failed to update object tags (${res.status})`)
+          }
+          return {
+            unsupported: false,
+            tags: Array.isArray(data?.tags) ? data.tags : validatedTags,
+          }
+        },
       })
-      const data = await res.json().catch(() => ({}))
-      if (res.status === 501 || data?.code === "NOT_IMPLEMENTED") {
+
+      if (outcome.status === "cancelled") {
+        return false
+      }
+      if (outcome.status === "invalid") {
+        toast.error(outcome.reason)
+        return false
+      }
+      if (outcome.status === "unsupported") {
         setUnsupported(true)
-        toast.error("Object tagging requires Garage v3.0.0+")
+        toast.error(outcome.reason)
         return false
       }
-      if (!res.ok) {
-        toast.error(data?.error || `Failed to update object tags (${res.status})`)
+      if (outcome.status === "stale") {
+        setTags(outcome.latestTags)
+        toast.error(outcome.reason)
         return false
       }
-      setTags(Array.isArray(data?.tags) ? data.tags : validated.tags)
+
+      setTags(outcome.tags)
       toast.success(successMsg)
       return true
     } catch (err: unknown) {
+      if (controller.signal.aborted) return false
       const msg = err instanceof Error ? err.message : "Failed to update object tags"
       toast.error(msg)
       return false
     } finally {
+      if (verifyAbortRef.current === controller) {
+        verifyAbortRef.current = null
+      }
       writeInFlightRef.current = false
-      setSaving(false)
+      setIsVerifying(false)
+      setIsWriting(false)
     }
   }
 
   const handleAddOrUpdate = async () => {
-    const k = tagKey.trim()
-    if (!k) {
+    if (tagKey.length === 0) {
       toast.error("Tag key is required")
       return
     }
-    const existingIdx = tags.findIndex((t) => t.Key === k)
+    if (codePointLength(tagKey) > 128) {
+      toast.error("Tag key exceeds 128 characters")
+      return
+    }
+    if (codePointLength(tagValue) > 256) {
+      toast.error("Tag value exceeds 256 characters")
+      return
+    }
+    const existingIdx = tags.findIndex((t) => t.Key === tagKey)
     const nextTags =
       existingIdx >= 0
-        ? tags.map((t, i) => (i === existingIdx ? { Key: k, Value: tagValue } : t))
-        : [...tags, { Key: k, Value: tagValue }]
+        ? tags.map((t, i) => (i === existingIdx ? { Key: tagKey, Value: tagValue } : t))
+        : [...tags, { Key: tagKey, Value: tagValue }]
 
     const ok = await persistTags(
       nextTags,
-      existingIdx >= 0 ? `Updated tag "${k}"` : `Added tag "${k}"`
+      existingIdx >= 0 ? `Updated tag "${tagKey}"` : `Added tag "${tagKey}"`
     )
     if (ok) {
       setTagKey("")
@@ -179,24 +253,29 @@ export function S3ObjectTagsDialog({
     await persistTags([], "Cleared all object tags")
   }
 
+  const handleDialogOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen) {
+      if (writeInFlightRef.current || isWriting) return
+      if (verifyAbortRef.current) {
+        verifyAbortRef.current.abort()
+        verifyAbortRef.current = null
+      }
+    }
+    onOpenChange(nextOpen)
+  }
+
   return (
-    <Dialog
-      open={open}
-      onOpenChange={(nextOpen) => {
-        if (!nextOpen && saving) return
-        onOpenChange(nextOpen)
-      }}
-    >
+    <Dialog open={open} onOpenChange={handleDialogOpenChange}>
       <DialogContent
         className="max-w-lg"
         onEscapeKeyDown={(e) => {
-          if (saving) e.preventDefault()
+          if (writeInFlightRef.current || isWriting) e.preventDefault()
         }}
         onPointerDownOutside={(e) => {
-          if (saving) e.preventDefault()
+          if (writeInFlightRef.current || isWriting) e.preventDefault()
         }}
         onInteractOutside={(e) => {
-          if (saving) e.preventDefault()
+          if (writeInFlightRef.current || isWriting) e.preventDefault()
         }}
       >
         <DialogHeader>
@@ -235,7 +314,7 @@ export function S3ObjectTagsDialog({
                   size="sm"
                   className="h-7 px-2 text-xs text-destructive hover:text-destructive"
                   onClick={handleClearAll}
-                  disabled={saving}
+                  disabled={isBusy}
                 >
                   Clear All
                 </Button>
@@ -263,7 +342,7 @@ export function S3ObjectTagsDialog({
                       <button
                         type="button"
                         onClick={() => handleDeleteTag(tag.Key)}
-                        disabled={saving}
+                        disabled={isBusy}
                         className="ml-1 text-muted-foreground hover:text-destructive disabled:opacity-50"
                         title={`Remove tag ${tag.Key}`}
                       >
@@ -287,8 +366,7 @@ export function S3ObjectTagsDialog({
                       placeholder="e.g. retention"
                       value={tagKey}
                       onChange={(e) => setTagKey(e.target.value)}
-                      maxLength={128}
-                      disabled={saving}
+                      disabled={isBusy}
                     />
                   </div>
                   <div className="grid gap-1.5">
@@ -300,8 +378,7 @@ export function S3ObjectTagsDialog({
                       placeholder="e.g. 30d"
                       value={tagValue}
                       onChange={(e) => setTagValue(e.target.value)}
-                      maxLength={256}
-                      disabled={saving}
+                      disabled={isBusy}
                     />
                   </div>
                 </div>
@@ -310,16 +387,17 @@ export function S3ObjectTagsDialog({
                     type="button"
                     size="sm"
                     onClick={handleAddOrUpdate}
-                    disabled={saving || !tagKey.trim()}
+                    disabled={isBusy || tagKey.length === 0}
                   >
-                    {saving ? (
+                    {isBusy ? (
                       <>
-                        <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" /> Saving...
+                        <Loader2 className="h-3.5 w-3.5 mr-1 animate-spin" />
+                        {isVerifying ? "Verifying..." : "Saving..."}
                       </>
                     ) : (
                       <>
                         <Plus className="h-3.5 w-3.5 mr-1" />
-                        {tags.some((t) => t.Key === tagKey.trim()) ? "Update Tag" : "Add Tag"}
+                        {tags.some((t) => t.Key === tagKey) ? "Update Tag" : "Add Tag"}
                       </>
                     )}
                   </Button>
@@ -334,7 +412,11 @@ export function S3ObjectTagsDialog({
         )}
 
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)} disabled={saving}>
+          <Button
+            variant="outline"
+            onClick={() => handleDialogOpenChange(false)}
+            disabled={isWriting}
+          >
             Close
           </Button>
         </DialogFooter>

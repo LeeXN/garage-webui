@@ -339,7 +339,7 @@ export function isGarageV21OrV22(version?: string | null): boolean {
 export function isGarageV23Line(version?: string | null): boolean {
   const parsed = parseGarageVersion(version);
   if (!parsed) return false;
-  return parsed.major >= 3 || (parsed.major === 2 && parsed.minor >= 3);
+  return (parsed.major === 3 && parsed.minor === 0) || (parsed.major === 2 && parsed.minor >= 3);
 }
 
 export interface GarageAdminCapabilities {
@@ -368,7 +368,7 @@ export function detectGarageAdminCapabilities(params: {
 
   if (parsedSelf) {
     const v23 = isGarageV23Line(trimmedSelf);
-    const v30 = parsedSelf.major >= 3;
+    const v30 = parsedSelf.major === 3 && parsedSelf.minor === 0;
     return {
       supportsAdminCors: v23,
       supportsAdminLifecycle: v23,

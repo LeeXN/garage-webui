@@ -195,13 +195,18 @@ async function startGarageV21TestCluster() {
       return;
     }
     if (url.pathname === "/v2/GetClusterStatistics") {
+      // Exact Garage v3.0.0-beta1 flat GetClusterStatisticsResponse schema (from api.json)
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify({
-          nodes: { total: 1, online: 1, storage: 1, gateway: 0 },
-          buckets: { total: 2, empty: 0 },
-          keys: { total: 4, active: 4, expired: 0 },
-          objects: { total: 1200, totalBytes: 123456, unfinishedUploads: 0, unfinishedMultipartUploads: 0 },
+          bucketCount: 2,
+          dataAvail: 1073741824,
+          metadataAvail: 268435456,
+          incompleteAvailInfo: false,
+          totalObjectCount: 1200,
+          totalObjectBytes: 123456,
+          totalUnfinishedUploads: 0,
+          totalUnfinishedMultipartUploads: 0,
         })
       );
       return;
@@ -224,13 +229,19 @@ async function startGarageV21TestCluster() {
       req.on("end", () => {
         const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
         if (body.websiteAccess !== undefined) {
+          // Faithfully reproduces Garage v3.0.0-beta1 src/api/admin/bucket.rs:352 quirk:
+          // `let error_document = wa.error_document.or(old_config.index_document.clone());`
+          const oldCfg = bucketAV3State.websiteAccess;
           bucketAV3State = {
             ...bucketAV3State,
             websiteAccess: {
               enabled: Boolean(body.websiteAccess.enabled),
-              indexDocument: body.websiteAccess.indexDocument ?? bucketAV3State.websiteAccess.indexDocument,
-              errorDocument: body.websiteAccess.errorDocument ?? bucketAV3State.websiteAccess.errorDocument,
-              routingRules: body.websiteAccess.routingRules ?? bucketAV3State.websiteAccess.routingRules,
+              indexDocument:
+                body.websiteAccess.indexDocument ??
+                oldCfg.indexDocument ??
+                (body.websiteAccess.enabled ? "index.html" : null),
+              errorDocument: body.websiteAccess.errorDocument ?? oldCfg.indexDocument ?? null,
+              routingRules: body.websiteAccess.routingRules ?? oldCfg.routingRules,
             },
           };
         }
@@ -284,16 +295,40 @@ async function startGarageV21TestCluster() {
     const credMatch = auth.match(/Credential=([^/]+)\//);
     const accessKeyId = credMatch?.[1];
     const keyRecord = accessKeyId ? keys.get(accessKeyId) : null;
-    if (!keyRecord) {
-      res.writeHead(403, { "Content-Type": "application/xml" });
-      res.end("<Error><Code>InvalidAccessKeyId</Code><Message>Invalid Access Key</Message></Error>");
-      return;
-    }
 
     const rawPath = url.pathname.replace(/^\/+/, "");
     const firstSlash = rawPath.indexOf("/");
     const bucketName = decodeURIComponent(firstSlash === -1 ? rawPath : rawPath.slice(0, firstSlash));
     const objectKey = firstSlash === -1 ? "" : decodeURIComponent(rawPath.slice(firstSlash + 1));
+
+    // Unauthenticated (anonymous) S3 request handling mirroring Garage v3.0.0-beta1 api_server.rs:214-315 & 427-436
+    if (!auth) {
+      if (bucketName === "backups") {
+        const allowed = bucketAV3State.anonymousAccess?.allowedOperations || [];
+        const isAllowed = (op) => allowed.includes(op) || allowed.includes("*");
+        // Only the 6 ctx.anon read endpoints execute anonymously; Put/Delete/HeadBucket are ALWAYS rejected!
+        if (req.method === "GET" && objectKey && !url.searchParams.has("tagging") && isAllowed("GetObject")) {
+          const obj = objectsByBucketId.get(BUCKET_ID_A).get(objectKey);
+          if (!obj) {
+            res.writeHead(404, { "Content-Type": "application/xml" });
+            res.end("<Error><Code>NoSuchKey</Code></Error>");
+            return;
+          }
+          res.writeHead(200, { "Content-Type": obj.ContentType, ETag: obj.ETag });
+          res.end(obj.Body);
+          return;
+        }
+      }
+      res.writeHead(403, { "Content-Type": "application/xml" });
+      res.end("<Error><Code>AccessDenied</Code><Message>Anonymous access denied</Message></Error>");
+      return;
+    }
+
+    if (!keyRecord) {
+      res.writeHead(403, { "Content-Type": "application/xml" });
+      res.end("<Error><Code>InvalidAccessKeyId</Code><Message>Invalid Access Key</Message></Error>");
+      return;
+    }
 
     const bucketEntry = resolveKeyBucket(accessKeyId, bucketName);
     if (!bucketEntry) {
@@ -980,15 +1015,23 @@ async function main() {
     assert.equal((await notImplRes.json()).code, "NOT_IMPLEMENTED");
     cluster.setTaggingSupported(true);
 
-    // Garage v3.0.0-beta1 Admin API proxy contract (GetClusterStatistics without freeform, UpdateBucket websiteAccess/anonymousAccess/tags)
+    // Garage v3.0.0-beta1 Admin API proxy contract validated directly against api.json OpenAPI schema!
+    const apiSpec = JSON.parse(fs.readFileSync(path.join(process.cwd(), "api.json"), "utf8"));
+    const statsRequired = apiSpec.components.schemas.GetClusterStatisticsResponse.required;
     const statsRes = await fetch(`${baseUrl}/api/garage/v2/GetClusterStatistics`, {
       headers: { Authorization: `Bearer ${cluster.adminToken}` },
     });
     assert.equal(statsRes.status, 200);
     const statsBody = await statsRes.json();
     assert.equal(statsBody.freeform, undefined);
-    assert.equal(statsBody.objects.total, 1200);
+    for (const reqField of statsRequired) {
+      assert.ok(Object.hasOwn(statsBody, reqField), `Missing required GetClusterStatisticsResponse field: ${reqField}`);
+    }
+    assert.equal(statsBody.bucketCount, 2);
+    assert.equal(statsBody.totalObjectCount, 1200);
+    assert.equal(statsBody.totalObjectBytes, 123456);
 
+    // Website disable preserving non-null errorDocument even under beta1 bucket.rs:352 quirk
     const updV3Res = await fetch(`${baseUrl}/api/garage/v2/UpdateBucket?id=${encodeURIComponent(cluster.bucketIdA)}`, {
       method: "POST",
       headers: {
@@ -996,6 +1039,7 @@ async function main() {
         Authorization: `Bearer ${cluster.adminToken}`,
       },
       body: JSON.stringify({
+        websiteAccess: { enabled: false, indexDocument: "index.html", errorDocument: "404.html" },
         anonymousAccess: { allowedOperations: ["GetObject", "HeadObject"] },
         tags: { env: "prod", team: "backup" },
       }),
@@ -1005,7 +1049,17 @@ async function main() {
     assert.deepEqual(updV3Body.anonymousAccess, { allowedOperations: ["GetObject", "HeadObject"] });
     assert.deepEqual(updV3Body.tags, { env: "prod", team: "backup" });
     assert.equal(updV3Body.websiteAccess.enabled, false);
-    console.log("  PASS: Garage v3.0.0-beta1 Object Tagging (200/400/403/501) & Admin API contract");
+    assert.equal(updV3Body.websiteAccess.errorDocument, "404.html");
+
+    // Verify unauthenticated anonymous S3 behavior: GetObject ALLOWED, PutObject & HeadBucket REJECTED
+    const anonGet = await fetch(`${cluster.s3Endpoint}/backups/REPORT.txt`);
+    assert.equal(anonGet.status, 200);
+    assert.equal(await anonGet.text(), "root report content");
+    const anonPut = await fetch(`${cluster.s3Endpoint}/backups/anon-write.txt`, { method: "PUT", body: "blocked" });
+    assert.equal(anonPut.status, 403);
+    const anonHeadBucket = await fetch(`${cluster.s3Endpoint}/backups`, { method: "HEAD" });
+    assert.equal(anonHeadBucket.status, 403);
+    console.log("  PASS: Garage v3.0.0-beta1 Object Tagging (200/400/403/501), OpenAPI-verified stats, Website quirk & Anonymous S3 read/write boundaries");
 
     console.log("\nALL LIVE END-TO-END TESTS PASSED!");
   } finally {

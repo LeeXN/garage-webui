@@ -3,17 +3,17 @@
 import { useEffect, useRef, useState } from "react"
 import { useQueryClient } from "@tanstack/react-query"
 import { toast } from "sonner"
-import { AlertTriangle, Globe2, Save, ShieldAlert } from "lucide-react"
+import { AlertTriangle, Globe2, Save, ShieldAlert, X } from "lucide-react"
 import { useUpdateBucket, type BucketInfo } from "@/hooks/use-garage"
 import { garageFetch } from "@/lib/api-client"
 import {
-  ANONYMOUS_OWNER_OPERATIONS,
-  ANONYMOUS_READ_OPERATIONS,
-  ANONYMOUS_WRITE_OPERATIONS,
+  ANONYMOUS_WILDCARD,
+  SUPPORTED_ANONYMOUS_OPERATIONS,
   assessAnonymousAccessRisk,
   classifyAnonymousOperation,
   executeVerifiedAnonymousAccessSave,
   normalizeAnonymousOperations,
+  partitionAnonymousOperations,
 } from "@/lib/garage-v30"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -33,16 +33,6 @@ interface AdminBucketAnonymousAccessCardProps {
   supported?: boolean
 }
 
-const QUICK_READ_OPS = [
-  "GetObject",
-  "HeadObject",
-  "ListObjectsV2",
-  "ListObjects",
-  "HeadBucket",
-  "GetBucketLocation",
-  "GetObjectTagging",
-] as const
-
 export function AdminBucketAnonymousAccessCard({
   bucket,
   supported = true,
@@ -54,8 +44,10 @@ export function AdminBucketAnonymousAccessCard({
     ? bucket.anonymousAccess.allowedOperations
     : []
 
-  const [selectedOps, setSelectedOps] = useState<string[]>(serverOps)
-  const [showAdvanced, setShowAdvanced] = useState(false)
+  const normalizedServer = [...new Set(serverOps)].sort()
+  const serverOpsKey = JSON.stringify(normalizedServer)
+
+  const [selectedOps, setSelectedOps] = useState<string[]>(normalizedServer)
   const [pendingConfirm, setPendingConfirm] = useState<{
     bucketId: string
     baselineOps: string[]
@@ -66,12 +58,6 @@ export function AdminBucketAnonymousAccessCard({
   const [isWriting, setIsWriting] = useState(false)
   const verifyAbortRef = useRef<AbortController | null>(null)
   const writingRef = useRef(false)
-
-  const normalizedServer = [...new Set(serverOps)].sort()
-  const serverOpsKey = JSON.stringify(normalizedServer)
-  const normalizedSelected = [...new Set(selectedOps)].sort()
-  const isDirty = serverOpsKey !== JSON.stringify(normalizedSelected)
-  const selectedRisk = assessAnonymousAccessRisk(normalizedSelected)
 
   useEffect(() => {
     setSelectedOps(JSON.parse(serverOpsKey) as string[])
@@ -86,18 +72,33 @@ export function AdminBucketAnonymousAccessCard({
   const isBusy = isVerifying || isWriting || updateBucket.isPending
   const isWriteInFlight = isWriting || updateBucket.isPending
 
+  const normalizedSelected = [...new Set(selectedOps)].sort()
+  const isDirty = serverOpsKey !== JSON.stringify(normalizedSelected)
+  const { active: serverActive, inactive: serverInactive } = partitionAnonymousOperations(normalizedServer)
+  const { inactive: selectedInactive } = partitionAnonymousOperations(normalizedSelected)
+  const selectedRisk = assessAnonymousAccessRisk(normalizedSelected)
+
   const toggleOperation = (op: string) => {
     setSelectedOps((prev) =>
       prev.includes(op) ? prev.filter((item) => item !== op) : [...prev, op]
     )
   }
 
+  const removeInactiveOp = (op: string) => {
+    setSelectedOps((prev) => prev.filter((item) => item !== op))
+  }
+
+  const removeAllInactiveOps = () => {
+    const inactiveSet = new Set(selectedInactive)
+    setSelectedOps((prev) => prev.filter((item) => !inactiveSet.has(item)))
+  }
+
   const executeSave = async (
     bucketId: string,
     baselineOps: string[],
     nextOps: string[]
-  ): Promise<boolean> => {
-    if (verifyAbortRef.current || writingRef.current) return false
+  ): Promise<"ok" | "cancelled" | "failed"> => {
+    if (verifyAbortRef.current || writingRef.current) return "failed"
     const controller = new AbortController()
     verifyAbortRef.current = controller
     setIsVerifying(true)
@@ -121,7 +122,7 @@ export function AdminBucketAnonymousAccessCard({
       })
 
       if (outcome.status === "cancelled") {
-        return false
+        return "cancelled"
       }
       if (outcome.status === "stale") {
         if (outcome.latestBucket) {
@@ -132,11 +133,11 @@ export function AdminBucketAnonymousAccessCard({
         }
         await queryClient.invalidateQueries({ queryKey: ["bucket"] })
         toast.error(outcome.reason)
-        return false
+        return "failed"
       }
       if (outcome.status === "not_applied") {
         toast.error(outcome.reason)
-        return false
+        return "failed"
       }
 
       toast.success(
@@ -144,12 +145,12 @@ export function AdminBucketAnonymousAccessCard({
           ? "Anonymous access disabled"
           : `Anonymous access updated (${nextOps.length} operation(s))`
       )
-      return true
+      return "ok"
     } catch (error: unknown) {
-      if (controller.signal.aborted) return false
+      if (controller.signal.aborted) return "cancelled"
       const msg = error instanceof Error ? error.message : "Failed to update anonymous access"
       toast.error(msg)
-      return false
+      return "failed"
     } finally {
       if (verifyAbortRef.current === controller) {
         verifyAbortRef.current = null
@@ -163,19 +164,20 @@ export function AdminBucketAnonymousAccessCard({
   const handleSaveClick = async () => {
     let validated: string[]
     try {
-      validated = normalizeAnonymousOperations(selectedOps)
+      validated = normalizeAnonymousOperations(selectedOps, normalizedServer)
     } catch (error: unknown) {
       toast.error(error instanceof Error ? error.message : "Invalid operation")
       return
     }
 
-    // Disabling anonymous access completely needs no confirmation modal
-    if (validated.length === 0) {
-      await executeSave(bucket.id, normalizedServer, [])
+    // Disabling anonymous access completely or removing only inactive operations needs no public-exposure modal
+    const nextPartition = partitionAnonymousOperations(validated)
+    if (validated.length === 0 || nextPartition.active.length === 0) {
+      await executeSave(bucket.id, normalizedServer, validated)
       return
     }
 
-    // Enabling or modifying non-empty anonymous access opens an explicit confirmation dialog
+    // Enabling or modifying active anonymous read access opens an explicit confirmation dialog
     setRiskAckChecked(false)
     setPendingConfirm({
       bucketId: bucket.id,
@@ -196,12 +198,13 @@ export function AdminBucketAnonymousAccessCard({
 
   const handleConfirmSave = async () => {
     if (!pendingConfirm || isBusy) return
-    const ok = await executeSave(
+    const result = await executeSave(
       pendingConfirm.bucketId,
       pendingConfirm.baselineOps,
       pendingConfirm.nextOps
     )
-    if (ok) {
+    // Close confirmation dialog on success OR stale/error so operator must re-review latest config
+    if (result !== "cancelled") {
       setPendingConfirm(null)
       setRiskAckChecked(false)
     }
@@ -220,7 +223,7 @@ export function AdminBucketAnonymousAccessCard({
             </Badge>
           </div>
           <CardDescription>
-            Bucket-level anonymous S3 operations require Garage v3.0.0 or newer.
+            Bucket-level anonymous S3 read operations require Garage v3.0.0 or newer.
           </CardDescription>
         </CardHeader>
       </Card>
@@ -244,29 +247,35 @@ export function AdminBucketAnonymousAccessCard({
           </div>
           <Badge
             variant={
-              normalizedServer.length === 0
+              serverActive.length === 0
                 ? "outline"
-                : assessAnonymousAccessRisk(normalizedServer).level === "read"
-                  ? "secondary"
-                  : "destructive"
+                : serverActive.includes(ANONYMOUS_WILDCARD)
+                  ? "destructive"
+                  : "secondary"
             }
           >
-            {normalizedServer.length === 0
-              ? "Disabled"
-              : `${normalizedServer.length} op(s) public`}
+            {serverActive.length === 0
+              ? serverInactive.length > 0
+                ? `${serverInactive.length} inactive op(s)`
+                : "Disabled"
+              : serverActive.includes(ANONYMOUS_WILDCARD)
+                ? "All read ops (*)"
+                : `${serverActive.length} read op(s) public`}
           </Badge>
         </div>
         <CardDescription>
-          Allow selected S3 operations on this bucket without authentication credentials.
+          Allow selected read-only S3 operations on this bucket without authentication credentials.
+          Garage v3.0.0-beta1 enforces read-only anonymous execution (write and owner requests always
+          require credentials).
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
         {selectedRisk.level !== "none" && (
           <div
             className={`rounded-md border p-3 text-xs flex items-start gap-2 ${
-              selectedRisk.level === "read"
-                ? "border-amber-500/50 bg-amber-500/10 text-amber-900 dark:text-amber-200"
-                : "border-destructive/50 bg-destructive/10 text-destructive"
+              selectedRisk.level === "wildcard"
+                ? "border-destructive/50 bg-destructive/10 text-destructive"
+                : "border-amber-500/50 bg-amber-500/10 text-amber-900 dark:text-amber-200"
             }`}
           >
             <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
@@ -276,10 +285,10 @@ export function AdminBucketAnonymousAccessCard({
 
         <div className="space-y-2">
           <Label className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-            Public Read Operations
+            Supported Anonymous Read Operations (Garage v3.0.0-beta1)
           </Label>
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-            {QUICK_READ_OPS.map((op) => (
+            {SUPPORTED_ANONYMOUS_OPERATIONS.map((op) => (
               <label
                 key={op}
                 className="flex items-center gap-2 rounded border px-2.5 py-1.5 text-xs cursor-pointer hover:bg-muted/50"
@@ -297,84 +306,70 @@ export function AdminBucketAnonymousAccessCard({
           </div>
         </div>
 
-        <div className="pt-1">
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="h-7 px-2 text-xs text-muted-foreground"
-            onClick={() => setShowAdvanced((v) => !v)}
-          >
-            {showAdvanced
-              ? "Hide advanced / high-risk operations"
-              : "Show advanced / write & owner operations"}
-          </Button>
+        <div className="space-y-2 border-t pt-3">
+          <Label className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+            Wildcard
+          </Label>
+          <label className="flex items-start gap-2 rounded border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-xs cursor-pointer hover:bg-amber-500/10">
+            <input
+              type="checkbox"
+              className="mt-0.5 h-3.5 w-3.5 accent-destructive"
+              checked={selectedOps.includes(ANONYMOUS_WILDCARD)}
+              disabled={isBusy}
+              onChange={() => toggleOperation(ANONYMOUS_WILDCARD)}
+            />
+            <div className="space-y-0.5">
+              <div className="font-mono font-semibold">* (All supported anonymous read operations)</div>
+              <div className="text-muted-foreground">
+                Matches all anonymous read endpoints supported by Garage (currently the 6 operations
+                above). Does not grant anonymous write or owner access, though future Garage versions
+                may add more anonymous read endpoints.
+              </div>
+            </div>
+          </label>
         </div>
 
-        {showAdvanced && (
-          <div className="space-y-3 rounded-md border p-3 bg-muted/20">
-            <div className="space-y-2">
-              <Label className="text-xs font-semibold text-muted-foreground">
-                Additional Read Operations
-              </Label>
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                {ANONYMOUS_READ_OPERATIONS.filter(
-                  (op) => !(QUICK_READ_OPS as readonly string[]).includes(op)
-                ).map((op) => (
-                  <label key={op} className="flex items-center gap-2 text-xs cursor-pointer">
-                    <input
-                      type="checkbox"
-                      className="h-3.5 w-3.5 accent-primary"
-                      checked={selectedOps.includes(op)}
-                      disabled={isBusy}
-                      onChange={() => toggleOperation(op)}
-                    />
-                    <span className="font-mono">{op}</span>
-                  </label>
-                ))}
-              </div>
+        {selectedInactive.length > 0 && (
+          <div className="space-y-2 rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-xs">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <span className="font-semibold text-amber-900 dark:text-amber-200">
+                Inactive operations configured on server ({selectedInactive.length})
+              </span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-6 px-2 text-[11px]"
+                disabled={isBusy}
+                onClick={removeAllInactiveOps}
+              >
+                Remove All Inactive
+              </Button>
             </div>
-
-            <div className="space-y-2 border-t pt-2">
-              <Label className="text-xs font-semibold text-destructive">
-                Write / Delete Operations (High Risk)
-              </Label>
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                {ANONYMOUS_WRITE_OPERATIONS.map((op) => (
-                  <label key={op} className="flex items-center gap-2 text-xs cursor-pointer">
-                    <input
-                      type="checkbox"
-                      className="h-3.5 w-3.5 accent-destructive"
-                      checked={selectedOps.includes(op)}
-                      disabled={isBusy}
-                      onChange={() => toggleOperation(op)}
-                    />
-                    <span className="font-mono">{op}</span>
-                  </label>
-                ))}
-              </div>
-            </div>
-
-            <div className="space-y-2 border-t pt-2">
-              <Label className="text-xs font-semibold text-destructive">
-                Owner Operations & Wildcard (Critical Risk)
-              </Label>
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                {["*", ...ANONYMOUS_OWNER_OPERATIONS].map((op) => (
-                  <label key={op} className="flex items-center gap-2 text-xs cursor-pointer">
-                    <input
-                      type="checkbox"
-                      className="h-3.5 w-3.5 accent-destructive"
-                      checked={selectedOps.includes(op)}
-                      disabled={isBusy}
-                      onChange={() => toggleOperation(op)}
-                    />
-                    <span className="font-mono">
-                      {op === "*" ? "* (All Operations)" : op}
-                    </span>
-                  </label>
-                ))}
-              </div>
+            <p className="text-muted-foreground">
+              These operations exist in the bucket&apos;s stored anonymous list (e.g. set via CLI),
+              but Garage v3.0.0-beta1 rejects unauthenticated calls to them. They are preserved
+              until you remove them and click Save.
+            </p>
+            <div className="flex flex-wrap gap-1.5">
+              {selectedInactive.map((op) => (
+                <Badge
+                  key={op}
+                  variant="outline"
+                  className="font-mono text-[10px] flex items-center gap-1"
+                >
+                  <span>{op}</span>
+                  <button
+                    type="button"
+                    onClick={() => removeInactiveOp(op)}
+                    disabled={isBusy}
+                    className="hover:text-destructive disabled:opacity-50"
+                    title={`Remove inactive operation ${op}`}
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </Badge>
+              ))}
             </div>
           </div>
         )}
@@ -389,10 +384,17 @@ export function AdminBucketAnonymousAccessCard({
                 return (
                   <Badge
                     key={op}
-                    variant={cat === "read" ? "secondary" : "destructive"}
+                    variant={
+                      cat === "wildcard"
+                        ? "destructive"
+                        : cat === "read"
+                          ? "secondary"
+                          : "outline"
+                    }
                     className="font-mono text-[10px]"
                   >
                     {op}
+                    {cat === "inactive" || cat === "unknown" ? " (inactive)" : ""}
                   </Badge>
                 )
               })
@@ -438,11 +440,11 @@ export function AdminBucketAnonymousAccessCard({
             }}
           >
             <DialogHeader>
-              <DialogTitle className="flex items-center gap-2 text-destructive">
-                <ShieldAlert className="w-5 h-5" /> Confirm Public Anonymous Access
+              <DialogTitle className="flex items-center gap-2 text-amber-700 dark:text-amber-300">
+                <ShieldAlert className="w-5 h-5" /> Confirm Public Anonymous Read Access
               </DialogTitle>
               <DialogDescription>
-                Review the unauthenticated S3 operations being granted on bucket{" "}
+                Review the unauthenticated S3 read operations being granted on bucket{" "}
                 <strong className="font-mono">{bucketDisplay}</strong>.
               </DialogDescription>
             </DialogHeader>
@@ -450,23 +452,37 @@ export function AdminBucketAnonymousAccessCard({
               <div className="space-y-3 text-xs">
                 <div className="rounded-md border p-3 bg-muted/40 space-y-2">
                   <div className="font-medium text-foreground">
-                    Operations allowed without S3 credentials ({pendingConfirm.nextOps.length}):
+                    Operations saved to bucket anonymous policy ({pendingConfirm.nextOps.length}):
                   </div>
                   <div className="flex flex-wrap gap-1">
-                    {pendingConfirm.nextOps.map((op) => (
-                      <Badge
-                        key={op}
-                        variant={
-                          classifyAnonymousOperation(op) === "read" ? "secondary" : "destructive"
-                        }
-                        className="font-mono text-[10px]"
-                      >
-                        {op}
-                      </Badge>
-                    ))}
+                    {pendingConfirm.nextOps.map((op) => {
+                      const cat = classifyAnonymousOperation(op)
+                      return (
+                        <Badge
+                          key={op}
+                          variant={
+                            cat === "wildcard"
+                              ? "destructive"
+                              : cat === "read"
+                                ? "secondary"
+                                : "outline"
+                          }
+                          className="font-mono text-[10px]"
+                        >
+                          {op}
+                          {cat === "inactive" || cat === "unknown" ? " (inactive)" : ""}
+                        </Badge>
+                      )
+                    })}
                   </div>
                 </div>
-                <div className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-destructive">
+                <div
+                  className={`rounded-md border p-3 ${
+                    pendingRisk.hasWildcard
+                      ? "border-destructive/40 bg-destructive/10 text-destructive"
+                      : "border-amber-500/40 bg-amber-500/10 text-amber-900 dark:text-amber-200"
+                  }`}
+                >
                   {pendingRisk.summary}
                 </div>
                 {pendingRisk.requiresExplicitCheckbox && (
@@ -479,8 +495,9 @@ export function AdminBucketAnonymousAccessCard({
                       onChange={(e) => setRiskAckChecked(e.target.checked)}
                     />
                     <span className="text-foreground">
-                      I understand that unauthenticated users will be able to modify, delete, or
-                      administer data in this bucket.
+                      I understand that wildcard (<code>*</code>) exposes all supported anonymous
+                      read operations on this bucket without S3 credentials, including any read
+                      endpoints added in future Garage versions.
                     </span>
                   </label>
                 )}
@@ -495,7 +512,7 @@ export function AdminBucketAnonymousAccessCard({
                 Cancel
               </Button>
               <Button
-                variant={pendingRisk?.requiresExplicitCheckbox ? "destructive" : "default"}
+                variant={pendingRisk?.hasWildcard ? "destructive" : "default"}
                 disabled={
                   isBusy ||
                   Boolean(pendingRisk?.requiresExplicitCheckbox && !riskAckChecked)

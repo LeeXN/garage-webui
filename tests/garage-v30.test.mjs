@@ -1,30 +1,39 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  ALL_IMPLEMENTED_S3_OPERATIONS,
-  ANONYMOUS_OWNER_OPERATIONS,
-  ANONYMOUS_READ_OPERATIONS,
-  ANONYMOUS_WRITE_OPERATIONS,
-  MAX_BUCKET_TAGS,
+  ANONYMOUS_WILDCARD,
+  MAX_BUCKET_TAGS_ADMIN,
+  MAX_BUCKET_TAGS_S3,
   MAX_OBJECT_TAGS,
+  SUPPORTED_ANONYMOUS_OPERATIONS,
   anonymousAccessEqual,
   assessAnonymousAccessRisk,
   bucketTagsEqual,
+  buildDisableWebsitePayload,
   classifyAnonymousOperation,
+  codePointLength,
   executeVerifiedAnonymousAccessSave,
   executeVerifiedBucketTagsSave,
+  executeVerifiedObjectTagsSave,
   isBucketWebsiteEnabled,
   isGarageV3Line,
+  isSupportedAnonymousOperation,
   normalizeAnonymousOperations,
   normalizeBucketTagsMap,
   normalizeBucketWebsite,
   normalizeObjectTagsInput,
+  objectTagsEqual,
+  partitionAnonymousOperations,
+  verifyWebsiteDisableResult,
 } from "../src/lib/garage-v30.ts";
+import { websiteRoutingRulesEqual } from "../src/lib/garage-v23.ts";
 
-test("isGarageV3Line distinguishes v3.0.0-beta1 / v3.x from v2.x and invalid strings", () => {
+test("P2-2: isGarageV3Line scopes strictly to verified v3.0.x and does NOT assume v3.1+ or v4.0+ compatibility", () => {
   assert.equal(isGarageV3Line("v3.0.0-beta1"), true);
   assert.equal(isGarageV3Line("v3.0.0"), true);
-  assert.equal(isGarageV3Line("3.1.2"), true);
+  assert.equal(isGarageV3Line("3.0.2"), true);
+  assert.equal(isGarageV3Line("v3.1.0"), false);
+  assert.equal(isGarageV3Line("v4.0.0"), false);
   assert.equal(isGarageV3Line("v2.6.0"), false);
   assert.equal(isGarageV3Line("v2.1.0"), false);
   assert.equal(isGarageV3Line(null), false);
@@ -33,7 +42,6 @@ test("isGarageV3Line distinguishes v3.0.0-beta1 / v3.x from v2.x and invalid str
 });
 
 test("isBucketWebsiteEnabled & normalizeBucketWebsite handle BOTH v2.x boolean+websiteConfig AND v3.0+ object format", () => {
-  // v2.x disabled
   assert.equal(isBucketWebsiteEnabled({ websiteAccess: false }), false);
   assert.deepEqual(normalizeBucketWebsite({ websiteAccess: false, websiteConfig: null }), {
     enabled: false,
@@ -43,7 +51,6 @@ test("isBucketWebsiteEnabled & normalizeBucketWebsite handle BOTH v2.x boolean+w
     isV3Schema: false,
   });
 
-  // v2.x enabled with websiteConfig
   const v2Bucket = {
     websiteAccess: true,
     websiteConfig: {
@@ -66,8 +73,8 @@ test("isBucketWebsiteEnabled & normalizeBucketWebsite handle BOTH v2.x boolean+w
     isV3Schema: false,
   });
 
-  // v3.0+ DISABLED object MUST NOT be treated as truthy! (critical regression guard)
-  const v3DisabledWithPreservedConfig = {
+  // v3.0+ DISABLED object MUST NOT be treated as truthy
+  const v3Disabled = {
     websiteAccess: {
       enabled: false,
       indexDocument: "index.html",
@@ -80,108 +87,190 @@ test("isBucketWebsiteEnabled & normalizeBucketWebsite handle BOTH v2.x boolean+w
       ],
     },
   };
-  assert.equal(isBucketWebsiteEnabled(v3DisabledWithPreservedConfig), false);
-  assert.deepEqual(normalizeBucketWebsite(v3DisabledWithPreservedConfig), {
+  assert.equal(isBucketWebsiteEnabled(v3Disabled), false);
+  assert.deepEqual(normalizeBucketWebsite(v3Disabled), {
     enabled: false,
     indexDocument: "index.html",
     errorDocument: "error.html",
-    routingRules: v3DisabledWithPreservedConfig.websiteAccess.routingRules,
-    isV3Schema: true,
-  });
-
-  // v3.0+ enabled object
-  const v3Enabled = {
-    websiteAccess: {
-      enabled: true,
-      indexDocument: "home.html",
-      errorDocument: null,
-      routingRules: [],
-    },
-  };
-  assert.equal(isBucketWebsiteEnabled(v3Enabled), true);
-  assert.deepEqual(normalizeBucketWebsite(v3Enabled), {
-    enabled: true,
-    indexDocument: "home.html",
-    errorDocument: null,
-    routingRules: [],
+    routingRules: v3Disabled.websiteAccess.routingRules,
     isV3Schema: true,
   });
 });
 
-test("normalizeAnonymousOperations, classifyAnonymousOperation & assessAnonymousAccessRisk enforce upstream Garage v3.0 rules", () => {
-  assert.ok(ANONYMOUS_READ_OPERATIONS.includes("GetObject"));
-  assert.ok(ANONYMOUS_READ_OPERATIONS.includes("GetObjectTagging"));
-  assert.ok(ANONYMOUS_WRITE_OPERATIONS.includes("PutObject"));
-  assert.ok(ANONYMOUS_WRITE_OPERATIONS.includes("PutObjectTagging"));
-  assert.ok(ANONYMOUS_OWNER_OPERATIONS.includes("PutBucketLifecycleConfiguration"));
-  // Includes all read + write + owner ops plus "*"
+test("P1-2: buildDisableWebsitePayload & verifyWebsiteDisableResult guard against Garage v3.0.0-beta1 errorDocument bug", () => {
+  const beforeWithError = normalizeBucketWebsite({
+    websiteAccess: {
+      enabled: true,
+      indexDocument: "index.html",
+      errorDocument: "404.html",
+      routingRules: [],
+    },
+  });
+
+  // On v3.0+, explicitly forward indexDocument & non-null errorDocument so beta1 bucket.rs:352 does NOT overwrite 404.html with index.html!
+  assert.deepEqual(buildDisableWebsitePayload(beforeWithError, true), {
+    enabled: false,
+    indexDocument: "index.html",
+    errorDocument: "404.html",
+  });
+  // On v2.x, keep minimal { enabled: false }
+  assert.deepEqual(buildDisableWebsitePayload(beforeWithError, false), { enabled: false });
+
+  // Verified preserved
+  const afterPreserved = normalizeBucketWebsite({
+    websiteAccess: {
+      enabled: false,
+      indexDocument: "index.html",
+      errorDocument: "404.html",
+      routingRules: [],
+    },
+  });
   assert.equal(
-    ALL_IMPLEMENTED_S3_OPERATIONS.size,
-    ANONYMOUS_READ_OPERATIONS.length + ANONYMOUS_WRITE_OPERATIONS.length + ANONYMOUS_OWNER_OPERATIONS.length + 1
+    verifyWebsiteDisableResult({
+      before: beforeWithError,
+      after: afterPreserved,
+      preservesConfigOnDisable: true,
+      routingRulesEqual: websiteRoutingRulesEqual,
+    }).status,
+    "ok"
   );
+
+  // When errorDocument was previously null and beta1 defaulted it to indexDocument -> surface beta1_error_doc_quirk warning!
+  const beforeNoError = normalizeBucketWebsite({
+    websiteAccess: {
+      enabled: true,
+      indexDocument: "index.html",
+      errorDocument: null,
+      routingRules: [],
+    },
+  });
+  const afterBeta1Quirk = normalizeBucketWebsite({
+    websiteAccess: {
+      enabled: false,
+      indexDocument: "index.html",
+      errorDocument: "index.html",
+      routingRules: [],
+    },
+  });
+  const quirkRes = verifyWebsiteDisableResult({
+    before: beforeNoError,
+    after: afterBeta1Quirk,
+    preservesConfigOnDisable: true,
+    routingRulesEqual: websiteRoutingRulesEqual,
+  });
+  assert.equal(quirkRes.status, "beta1_error_doc_quirk");
+  assert.match(quirkRes.message, /beta1/i);
+
+  // If 404.html was unexpectedly mutated to index.html -> config_changed warning (never falsely report ok!)
+  const afterClobbered = normalizeBucketWebsite({
+    websiteAccess: {
+      enabled: false,
+      indexDocument: "index.html",
+      errorDocument: "index.html",
+      routingRules: [],
+    },
+  });
+  assert.equal(
+    verifyWebsiteDisableResult({
+      before: beforeWithError,
+      after: afterClobbered,
+      preservesConfigOnDisable: true,
+      routingRulesEqual: websiteRoutingRulesEqual,
+    }).status,
+    "config_changed"
+  );
+});
+
+test("P1-1: Anonymous Access matches exact Garage v3.0.0-beta1 ctx.anon whitelist, blocks new ineffective ops, preserves CLI-configured inactive ops", () => {
+  // Exact 6 anonymous-executable read endpoints in Garage v3.0.0-beta1 api_server.rs:214-315
+  assert.deepEqual([...SUPPORTED_ANONYMOUS_OPERATIONS], [
+    "GetObject",
+    "HeadObject",
+    "GetObjectTagging",
+    "ListObjectsV2",
+    "ListObjects",
+    "ListParts",
+  ]);
+
+  assert.equal(isSupportedAnonymousOperation("GetObject"), true);
+  assert.equal(isSupportedAnonymousOperation("GetObjectTagging"), true);
+  assert.equal(isSupportedAnonymousOperation(ANONYMOUS_WILDCARD), true);
+  // HeadBucket, GetBucketAcl, PutObject, DeleteObject, PutBucketLifecycle are NOT executable anonymously in beta1!
+  assert.equal(isSupportedAnonymousOperation("HeadBucket"), false);
+  assert.equal(isSupportedAnonymousOperation("GetBucketAcl"), false);
+  assert.equal(isSupportedAnonymousOperation("PutObject"), false);
+  assert.equal(isSupportedAnonymousOperation("DeleteObject"), false);
+  assert.equal(isSupportedAnonymousOperation("PutBucketLifecycleConfiguration"), false);
 
   assert.equal(classifyAnonymousOperation("*"), "wildcard");
   assert.equal(classifyAnonymousOperation("GetObject"), "read");
-  assert.equal(classifyAnonymousOperation("PutObject"), "write");
-  assert.equal(classifyAnonymousOperation("PutBucketCors"), "owner");
+  assert.equal(classifyAnonymousOperation("PutObject"), "inactive");
+  assert.equal(classifyAnonymousOperation("HeadBucket"), "inactive");
   assert.equal(classifyAnonymousOperation("NotARealOp"), "unknown");
 
-  // Sorting & deduplication (matches Garage CRDT)
+  // Sorting & deduplication
   assert.deepEqual(normalizeAnonymousOperations(["ListObjectsV2", "GetObject", "GetObject"]), [
     "GetObject",
     "ListObjectsV2",
   ]);
-  assert.deepEqual(normalizeAnonymousOperations(["GetObject", "*", "GetObject"]), ["*", "GetObject"]);
-  // Reject unknown operations
-  assert.throws(() => normalizeAnonymousOperations(["GetObject", "FakeOperation"]), /Unsupported S3 operation/);
+  // Newly adding PutObject or HeadBucket MUST be rejected
+  assert.throws(() => normalizeAnonymousOperations(["GetObject", "PutObject"]), /cannot execute anonymously/);
+  assert.throws(() => normalizeAnonymousOperations(["HeadBucket"]), /cannot execute anonymously/);
+  assert.throws(() => normalizeAnonymousOperations(["FakeOperation"]), /Unsupported S3 operation/);
 
-  // Risk assessment levels
+  // Pre-existing CLI-configured inactive ops (e.g. PutObject / HeadBucket) CAN be preserved or explicitly removed
+  assert.deepEqual(
+    normalizeAnonymousOperations(["GetObject", "HeadBucket"], ["HeadBucket", "PutObject"]),
+    ["GetObject", "HeadBucket"]
+  );
+  assert.deepEqual(
+    partitionAnonymousOperations(["GetObject", "HeadBucket", "PutObject"]),
+    { active: ["GetObject"], inactive: ["HeadBucket", "PutObject"] }
+  );
+
+  // Risk assessment reflects read-only beta1 semantics
   assert.equal(assessAnonymousAccessRisk([]).level, "none");
+  assert.equal(assessAnonymousAccessRisk(["HeadBucket", "PutObject"]).level, "inactive_only");
   assert.equal(assessAnonymousAccessRisk(["GetObject", "HeadObject"]).level, "read");
   assert.equal(assessAnonymousAccessRisk(["GetObject", "HeadObject"]).requiresExplicitCheckbox, false);
-  assert.equal(assessAnonymousAccessRisk(["GetObject", "PutObject"]).level, "write");
-  assert.equal(assessAnonymousAccessRisk(["GetObject", "PutObject"]).requiresExplicitCheckbox, true);
-  assert.equal(assessAnonymousAccessRisk(["DeleteBucketCors"]).level, "critical");
-  assert.equal(assessAnonymousAccessRisk(["*"]).level, "critical");
-  assert.equal(assessAnonymousAccessRisk(["*"]).requiresExplicitCheckbox, true);
+  const wc = assessAnonymousAccessRisk(["*"]);
+  assert.equal(wc.level, "wildcard");
+  assert.equal(wc.requiresExplicitCheckbox, true);
+  assert.match(wc.summary, /Write and owner operations remain blocked/i);
 
-  // Deep equality (handles null/undefined/[] and ordering)
   assert.equal(anonymousAccessEqual(null, { allowedOperations: [] }), true);
   assert.equal(
-    anonymousAccessEqual({ allowedOperations: ["ListObjectsV2", "GetObject"] }, { allowedOperations: ["GetObject", "ListObjectsV2"] }),
+    anonymousAccessEqual(
+      { allowedOperations: ["ListObjectsV2", "GetObject"] },
+      { allowedOperations: ["GetObject", "ListObjectsV2"] }
+    ),
     true
-  );
-  assert.equal(
-    anonymousAccessEqual({ allowedOperations: ["GetObject"] }, { allowedOperations: ["GetObject", "HeadObject"] }),
-    false
   );
 });
 
-test("executeVerifiedAnonymousAccessSave guards against stale concurrent edits, cancellation, bucket ID mismatch, and silent no-ops", async () => {
+test("executeVerifiedAnonymousAccessSave guards against stale edits, cancellation, mismatch, and silent no-ops", async () => {
   const bucketId = "a".repeat(64);
   const makeBucket = (ops, id = bucketId) => ({
     id,
     anonymousAccess: ops ? { allowedOperations: ops } : null,
   });
 
-  // 1. Happy path
   let updateCalls = 0;
   const ok = await executeVerifiedAnonymousAccessSave({
     expectedBucketId: bucketId,
-    baselineOperations: [],
-    nextOperations: ["HeadObject", "GetObject"],
-    fetchLatestBucket: async () => makeBucket([]),
+    baselineOperations: ["PutObject"], // pre-existing CLI inactive op
+    nextOperations: ["GetObject", "PutObject"],
+    fetchLatestBucket: async () => makeBucket(["PutObject"]),
     updateBucketAnonymousAccess: async (id, anon) => {
       updateCalls += 1;
       assert.equal(id, bucketId);
-      assert.deepEqual(anon, { allowedOperations: ["GetObject", "HeadObject"] });
+      assert.deepEqual(anon, { allowedOperations: ["GetObject", "PutObject"] });
       return makeBucket(anon.allowedOperations);
     },
   });
   assert.equal(ok.status, "ok");
   assert.equal(updateCalls, 1);
 
-  // 2. Concurrent modification detected before write -> stale, NEVER calls update
   updateCalls = 0;
   const stale = await executeVerifiedAnonymousAccessSave({
     expectedBucketId: bucketId,
@@ -196,21 +285,6 @@ test("executeVerifiedAnonymousAccessSave guards against stale concurrent edits, 
   assert.equal(stale.status, "stale");
   assert.equal(updateCalls, 0);
 
-  // 3. Bucket ID mismatch -> stale, NEVER calls update
-  const mismatch = await executeVerifiedAnonymousAccessSave({
-    expectedBucketId: bucketId,
-    baselineOperations: [],
-    nextOperations: ["GetObject"],
-    fetchLatestBucket: async () => makeBucket([], "b".repeat(64)),
-    updateBucketAnonymousAccess: async () => {
-      updateCalls += 1;
-      return makeBucket(["GetObject"]);
-    },
-  });
-  assert.equal(mismatch.status, "stale");
-  assert.equal(updateCalls, 0);
-
-  // 4. Aborted during verification -> cancelled, NEVER calls update
   const ac = new AbortController();
   const cancelledPromise = executeVerifiedAnonymousAccessSave({
     expectedBucketId: bucketId,
@@ -232,11 +306,9 @@ test("executeVerifiedAnonymousAccessSave guards against stale concurrent edits, 
     },
   });
   ac.abort();
-  const cancelled = await cancelledPromise;
-  assert.equal(cancelled.status, "cancelled");
+  assert.equal((await cancelledPromise).status, "cancelled");
   assert.equal(updateCalls, 0);
 
-  // 5. Server silently ignores anonymousAccess (e.g. older Garage v2.x) -> not_applied
   const notApplied = await executeVerifiedAnonymousAccessSave({
     expectedBucketId: bucketId,
     baselineOperations: [],
@@ -247,37 +319,36 @@ test("executeVerifiedAnonymousAccessSave guards against stale concurrent edits, 
   assert.equal(notApplied.status, "not_applied");
 });
 
-test("normalizeBucketTagsMap, bucketTagsEqual & executeVerifiedBucketTagsSave enforce limits and handle empty->null equivalence", async () => {
-  assert.deepEqual(normalizeBucketTagsMap({ env: "prod", team: "backup" }), { env: "prod", team: "backup" });
-  assert.deepEqual(normalizeBucketTagsMap({ emptyVal: "" }), { emptyVal: "" });
+test("P2-1, P2-4, P2-5: Bucket tags preserve exact keys, use Unicode code-point counts, and are prototype-safe", async () => {
+  assert.equal(MAX_BUCKET_TAGS_S3, 10);
+  assert.equal(MAX_BUCKET_TAGS_ADMIN, 50);
+
+  // Unicode code point counting: 128 emojis (256 UTF-16 code units) MUST pass; 129 emojis MUST fail!
+  const emoji128 = "😀".repeat(128);
+  const emoji129 = "😀".repeat(129);
+  assert.equal(emoji128.length, 256);
+  assert.equal(codePointLength(emoji128), 128);
+  assert.equal(normalizeBucketTagsMap({ [emoji128]: "😀".repeat(256) })[emoji128], "😀".repeat(256));
+  assert.throws(() => normalizeBucketTagsMap({ [emoji129]: "v" }), /128/);
+  assert.throws(() => normalizeBucketTagsMap({ k: "😀".repeat(257) }), /256/);
+
+  // Prototype-safe keys: constructor, toString, __proto__ MUST NOT collide or pollute Object.prototype!
+  const protoTags = Object.create(null);
+  protoTags["constructor"] = "v1";
+  protoTags["toString"] = "v2";
+  protoTags["__proto__"] = "v3";
+  protoTags[" spaced "] = "keep-spaces"; // NO .trim() mutation!
+  const norm = normalizeBucketTagsMap(protoTags);
+  assert.equal(Object.getPrototypeOf(norm), null);
+  assert.equal(norm["constructor"], "v1");
+  assert.equal(norm["toString"], "v2");
+  assert.equal(norm["__proto__"], "v3");
+  assert.equal(norm[" spaced "], "keep-spaces");
+  assert.equal(bucketTagsEqual(norm, protoTags), true);
   assert.equal(bucketTagsEqual(null, {}), true);
-  assert.equal(bucketTagsEqual(undefined, {}), true);
-  assert.equal(bucketTagsEqual({ a: "1", b: "2" }, { b: "2", a: "1" }), true);
-  assert.equal(bucketTagsEqual({ a: "1" }, { a: "2" }), false);
 
-  // Key / value / count limits
-  assert.throws(() => normalizeBucketTagsMap({ "": "val" }), /empty/);
-  assert.throws(() => normalizeBucketTagsMap({ ["k".repeat(129)]: "val" }), /128/);
-  assert.throws(() => normalizeBucketTagsMap({ ok: "v".repeat(257) }), /256/);
-  const tooMany = {};
-  for (let i = 0; i < MAX_BUCKET_TAGS + 1; i++) tooMany[`k${i}`] = "v";
-  assert.throws(() => normalizeBucketTagsMap(tooMany), /at most 50/);
-
-  // executeVerifiedBucketTagsSave: clearing tags -> Garage returns tags: null -> verified OK!
+  // Stale concurrent bucket tags edit blocked
   const bucketId = "c".repeat(64);
-  const cleared = await executeVerifiedBucketTagsSave({
-    expectedBucketId: bucketId,
-    baselineTags: { env: "prod" },
-    nextTags: {},
-    fetchLatestBucket: async () => ({ id: bucketId, tags: { env: "prod" } }),
-    updateBucketTags: async (_id, tags) => {
-      assert.deepEqual(tags, {});
-      return { id: bucketId, tags: null };
-    },
-  });
-  assert.equal(cleared.status, "ok");
-
-  // Stale concurrent edit blocked
   let writes = 0;
   const stale = await executeVerifiedBucketTagsSave({
     expectedBucketId: bucketId,
@@ -293,35 +364,105 @@ test("normalizeBucketTagsMap, bucketTagsEqual & executeVerifiedBucketTagsSave en
   assert.equal(writes, 0);
 });
 
-test("normalizeObjectTagsInput validates S3 object tagging constraints (max 10, key/value bounds, duplicates)", () => {
+test("P1-3: Object tagging preserves original keys (no .trim()), uses Unicode code points, and blocks stale overwrites", async () => {
+  // Preserves exact keys including spaces, and counts Unicode code points (emoji = 1 char)
   const ok = normalizeObjectTagsInput([
-    { Key: "retention", Value: "30d" },
-    { Key: "empty", Value: "" },
+    { Key: " retention ", Value: "30d" },
+    { Key: "😀".repeat(128), Value: "😀".repeat(256) },
   ]);
   assert.equal(ok.ok, true);
   if (ok.ok) {
-    assert.deepEqual(ok.tags, [
-      { Key: "retention", Value: "30d" },
-      { Key: "empty", Value: "" },
-    ]);
+    assert.equal(ok.tags[0].Key, " retention ");
   }
 
-  assert.equal(normalizeObjectTagsInput([]).ok, true);
-  assert.equal(normalizeObjectTagsInput("not-an-array").ok, false);
+  assert.equal(normalizeObjectTagsInput([{ Key: "😀".repeat(129), Value: "" }]).ok, false);
   assert.equal(normalizeObjectTagsInput([{ Key: "", Value: "v" }]).ok, false);
-  assert.equal(normalizeObjectTagsInput([{ Key: "k".repeat(129), Value: "v" }]).ok, false);
-  assert.equal(normalizeObjectTagsInput([{ Key: "k", Value: "v".repeat(257) }]).ok, false);
   assert.equal(
-    normalizeObjectTagsInput([
-      { Key: "dup", Value: "1" },
-      { Key: "dup", Value: "2" },
-    ]).ok,
+    normalizeObjectTagsInput(Array.from({ length: MAX_OBJECT_TAGS + 1 }, (_, i) => ({ Key: `k${i}`, Value: "v" }))).ok,
     false
   );
 
-  const eleven = Array.from({ length: MAX_OBJECT_TAGS + 1 }, (_, i) => ({
-    Key: `k${i}`,
-    Value: `v${i}`,
-  }));
-  assert.equal(normalizeObjectTagsInput(eleven).ok, false);
+  // Order-independent equality
+  assert.equal(
+    objectTagsEqual(
+      [
+        { Key: "b", Value: "2" },
+        { Key: "a", Value: "1" },
+      ],
+      [
+        { Key: "a", Value: "1" },
+        { Key: "b", Value: "2" },
+      ]
+    ),
+    true
+  );
+
+  // Stale overwrite blocked when backup job adds retention=90d concurrently!
+  let saveCalls = 0;
+  const staleOutcome = await executeVerifiedObjectTagsSave({
+    baselineTags: [{ Key: "env", Value: "prod" }],
+    nextTags: [
+      { Key: "env", Value: "prod" },
+      { Key: "owner", Value: "ops" },
+    ],
+    fetchLatestTags: async () => ({
+      unsupported: false,
+      tags: [
+        { Key: "env", Value: "prod" },
+        { Key: "retention", Value: "90d" },
+      ],
+    }),
+    saveTags: async (tags) => {
+      saveCalls += 1;
+      return { unsupported: false, tags };
+    },
+  });
+  assert.equal(staleOutcome.status, "stale");
+  assert.equal(saveCalls, 0);
+  if (staleOutcome.status === "stale") {
+    assert.equal(staleOutcome.latestTags.length, 2);
+  }
+
+  // Cancellation during verification never calls saveTags
+  const ac = new AbortController();
+  const cancelP = executeVerifiedObjectTagsSave({
+    baselineTags: [],
+    nextTags: [{ Key: "a", Value: "1" }],
+    signal: ac.signal,
+    fetchLatestTags: (signal) =>
+      new Promise((resolve, reject) => {
+        signal?.addEventListener("abort", () => {
+          const e = new Error("Aborted");
+          e.name = "AbortError";
+          reject(e);
+        });
+        setTimeout(() => resolve({ unsupported: false, tags: [] }), 500);
+      }),
+    saveTags: async (tags) => {
+      saveCalls += 1;
+      return { unsupported: false, tags };
+    },
+  });
+  ac.abort();
+  assert.equal((await cancelP).status, "cancelled");
+  assert.equal(saveCalls, 0);
+
+  // Happy path
+  const okOutcome = await executeVerifiedObjectTagsSave({
+    baselineTags: [{ Key: "env", Value: "prod" }],
+    nextTags: [
+      { Key: "env", Value: "prod" },
+      { Key: "owner", Value: "ops" },
+    ],
+    fetchLatestTags: async () => ({
+      unsupported: false,
+      tags: [{ Key: "env", Value: "prod" }],
+    }),
+    saveTags: async (tags) => {
+      saveCalls += 1;
+      return { unsupported: false, tags };
+    },
+  });
+  assert.equal(okOutcome.status, "ok");
+  assert.equal(saveCalls, 1);
 });

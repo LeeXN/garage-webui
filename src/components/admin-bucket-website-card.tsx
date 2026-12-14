@@ -12,7 +12,11 @@ import {
   normalizeWebsiteRoutingRuleInput,
   websiteRoutingRulesEqual,
 } from "@/lib/garage-v23"
-import { normalizeBucketWebsite } from "@/lib/garage-v30"
+import {
+  buildDisableWebsitePayload,
+  normalizeBucketWebsite,
+  verifyWebsiteDisableResult,
+} from "@/lib/garage-v30"
 import { config } from "@/config"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -98,22 +102,30 @@ export function AdminBucketWebsiteCard({
   }
 
   const handleConfirmDisableWebsite = async () => {
+    const beforeWeb = normalizeBucketWebsite(bucket)
+    const disablePayload = buildDisableWebsitePayload(beforeWeb, effectivePreservesOnDisable)
     try {
       const updated = await updateBucket.mutateAsync({
         id: bucket.id,
-        websiteAccess: { enabled: false },
+        websiteAccess: disablePayload,
       })
       const updatedWeb = normalizeBucketWebsite(updated)
-      if (updatedWeb.enabled) {
-        toast.error("Garage did not disable website access")
+      const verification = verifyWebsiteDisableResult({
+        before: beforeWeb,
+        after: updatedWeb,
+        preservesConfigOnDisable: effectivePreservesOnDisable,
+        routingRulesEqual: websiteRoutingRulesEqual,
+      })
+      if (verification.status === "not_disabled") {
+        toast.error(verification.message)
         return
       }
       setIsDisableConfirmOpen(false)
-      toast.success(
-        effectivePreservesOnDisable
-          ? "Website access disabled (configuration preserved)"
-          : "Website access disabled and website configuration cleared"
-      )
+      if (verification.status === "ok") {
+        toast.success(verification.message)
+      } else {
+        toast.warning(verification.message)
+      }
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : "Failed to disable website access"
       toast.error(msg)
@@ -139,6 +151,17 @@ export function AdminBucketWebsiteCard({
         },
       })
       const updatedWeb = normalizeBucketWebsite(updated)
+      if (
+        updatedWeb.indexDocument === trimmedIndex &&
+        nextErrorDoc === null &&
+        updatedWeb.errorDocument === trimmedIndex &&
+        effectivePreservesOnDisable
+      ) {
+        toast.warning(
+          `Index document saved, but Garage v3.0.0-beta1 defaulted the cleared Error Document to "${trimmedIndex}" (known upstream beta1 quirk).`
+        )
+        return
+      }
       if (updatedWeb.indexDocument !== trimmedIndex || updatedWeb.errorDocument !== nextErrorDoc) {
         toast.error("Garage did not apply the requested website document changes")
         return
@@ -458,6 +481,13 @@ export function AdminBucketWebsiteCard({
                   Routing rules: <strong>{routingRules.length}</strong> rule(s)
                 </li>
               </ul>
+              {effectivePreservesOnDisable && !website.errorDocument && (
+                <p className="text-amber-700 dark:text-amber-300 pt-1">
+                  Note: Due to a known Garage v3.0.0-beta1 Admin API quirk, disabling Website when
+                  Error Document is unset may default Error Document to{" "}
+                  <code>{website.indexDocument || "index.html"}</code>.
+                </p>
+              )}
             </div>
             <DialogFooter>
               <Button variant="outline" disabled={updateBucket.isPending} onClick={() => setIsDisableConfirmOpen(false)}>

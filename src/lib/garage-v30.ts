@@ -21,16 +21,27 @@ function parseGarageSemverV3(version?: string | null): {
 }
 
 /**
- * Matches Garage v3.0.0+ (including v3.0.0-beta1) where Admin API v2 introduces:
+ * Matches verified Garage v3.0.x releases (including `v3.0.0-beta1`) where Admin API v2 introduces:
  * - unified `BucketWebsiteAccess` object (and config preservation when disabling website)
- * - bucket-level `anonymousAccess` (`allowedOperations`)
+ * - bucket-level `anonymousAccess` (`allowedOperations`, read-only anonymous execution in beta1)
  * - bucket `tags` and S3 object tagging
  * - removal of `freeform` statistics fields and `LocalGetNodeInfoResponse.isUp`
+ *
+ * Intentionally scoped to `v3.0.x` so unverified future major/minor versions (e.g. `v4.x`)
+ * are not silently assumed compatible.
  */
 export function isGarageV3Line(version?: string | null): boolean {
   const parsed = parseGarageSemverV3(version);
   if (!parsed) return false;
-  return parsed.major >= 3;
+  return parsed.major === 3 && parsed.minor === 0;
+}
+
+/**
+ * Counts Unicode scalar values (code points), matching Rust `str::chars().count()`
+ * used by Garage's tagging validators.
+ */
+export function codePointLength(str: string): number {
+  return Array.from(str).length;
 }
 
 // --- Unified Website Access (Garage v2.x boolean + websiteConfig vs v3.0+ BucketWebsiteAccess object) ---
@@ -46,7 +57,7 @@ export interface NormalizedBucketWebsite {
 /**
  * Safely determines whether static website hosting is enabled across both
  * Garage v2.x (`websiteAccess: boolean`) and Garage v3.0+ (`websiteAccess: { enabled: boolean }`).
- * Never treats `{ enabled: false }` as truthy!
+ * Never treats `{ enabled: false }` as truthy.
  */
 export function isBucketWebsiteEnabled(
   bucket?: Pick<BucketInfo, "websiteAccess"> | { websiteAccess?: boolean | BucketWebsiteAccess | null } | null
@@ -59,7 +70,7 @@ export function isBucketWebsiteEnabled(
 }
 
 /**
- * Normalizes bucket website configuration across Garage v2.1–v2.6 and Garage v3.0+.
+ * Normalizes bucket website configuration across Garage v2.1–v2.6 and Garage v3.0.x.
  */
 export function normalizeBucketWebsite(
   bucket?: Pick<BucketInfo, "websiteAccess" | "websiteConfig"> | null
@@ -97,23 +108,130 @@ export function normalizeBucketWebsite(
   };
 }
 
-// --- Bucket Anonymous Access (Garage v3.0.0-beta1+) ---
+/**
+ * Builds the `UpdateBucket.websiteAccess` payload for disabling website access.
+ *
+ * On Garage v3.0.0-beta1, `admin/bucket.rs` has an upstream bug:
+ * `let error_document = wa.error_document.or(old_config.index_document.clone());`
+ * Explicitly forwarding existing non-empty `indexDocument` & `errorDocument` when disabling
+ * prevents Garage v3.0.0-beta1 from overwriting a configured `errorDocument` (e.g. `404.html`)
+ * with `indexDocument` (`index.html`).
+ */
+export function buildDisableWebsitePayload(
+  currentWebsite: NormalizedBucketWebsite,
+  preservesConfigOnDisable: boolean
+): BucketWebsiteAccess {
+  if (!preservesConfigOnDisable) {
+    return { enabled: false };
+  }
+  const payload: BucketWebsiteAccess = { enabled: false };
+  if (currentWebsite.indexDocument) {
+    payload.indexDocument = currentWebsite.indexDocument;
+  }
+  if (currentWebsite.errorDocument) {
+    payload.errorDocument = currentWebsite.errorDocument;
+  }
+  return payload;
+}
 
-export const ANONYMOUS_READ_OPERATIONS = [
+export type WebsiteDisableVerification =
+  | { status: "not_disabled"; message: string }
+  | { status: "ok"; message: string }
+  | { status: "beta1_error_doc_quirk"; message: string }
+  | { status: "config_changed"; message: string };
+
+/**
+ * Verifies the full returned website configuration after disabling website access.
+ * Never falsely claims "configuration preserved" when Garage v3.0.0-beta1 mutated
+ * `errorDocument` (for example, defaulting an unset `errorDocument` to `indexDocument`).
+ */
+export function verifyWebsiteDisableResult(params: {
+  before: NormalizedBucketWebsite;
+  after: NormalizedBucketWebsite;
+  preservesConfigOnDisable: boolean;
+  routingRulesEqual: (a: WebsiteRoutingRule[], b: WebsiteRoutingRule[]) => boolean;
+}): WebsiteDisableVerification {
+  const { before, after, preservesConfigOnDisable, routingRulesEqual } = params;
+  if (after.enabled) {
+    return {
+      status: "not_disabled",
+      message: "Garage did not disable website access.",
+    };
+  }
+  if (!preservesConfigOnDisable) {
+    return {
+      status: "ok",
+      message: "Website access disabled and website configuration cleared",
+    };
+  }
+
+  const indexPreserved = after.indexDocument === before.indexDocument;
+  const errorPreserved = after.errorDocument === before.errorDocument;
+  const rulesPreserved = routingRulesEqual(after.routingRules, before.routingRules);
+
+  if (indexPreserved && errorPreserved && rulesPreserved) {
+    return {
+      status: "ok",
+      message: "Website access disabled (configuration preserved)",
+    };
+  }
+
+  // Exact upstream Garage v3.0.0-beta1 quirk: when errorDocument was null, disabling website
+  // sets errorDocument = old indexDocument (src/api/admin/bucket.rs:352).
+  if (
+    indexPreserved &&
+    rulesPreserved &&
+    before.errorDocument === null &&
+    after.errorDocument !== null &&
+    after.errorDocument === after.indexDocument
+  ) {
+    return {
+      status: "beta1_error_doc_quirk",
+      message: `Website access disabled, but Garage v3.0.0-beta1 defaulted the unset Error Document to "${after.errorDocument}" (known upstream beta1 quirk).`,
+    };
+  }
+
+  return {
+    status: "config_changed",
+    message:
+      "Website access disabled, but the returned website configuration differs from the previous settings. Please review before re-enabling.",
+  };
+}
+
+// --- Bucket Anonymous Access (Garage v3.0.0-beta1) ---
+
+/**
+ * Exact set of S3 operations that Garage v3.0.0-beta1 actually dispatches on `ctx.anon`
+ * (without requiring S3 authentication) in `src/api/s3/api_server.rs:214-315` and
+ * `allow_anonymous_operation()` (`Authorization::Read`).
+ *
+ * All other S3 operations (including Write, Owner, and authenticated-only Read endpoints
+ * such as `HeadBucket`, `GetBucketLocation`, `GetBucketVersioning`, `GetBucketAcl`, and
+ * `ListMultipartUploads`) are rejected without credentials in v3.0.0-beta1.
+ */
+export const SUPPORTED_ANONYMOUS_OPERATIONS = [
   "GetObject",
   "HeadObject",
+  "GetObjectTagging",
   "ListObjectsV2",
   "ListObjects",
+  "ListParts",
+] as const;
+
+export const ANONYMOUS_WILDCARD = "*" as const;
+
+/**
+ * Complete set of endpoint names accepted by Garage v3.0.0-beta1's Admin API
+ * (`ALL_ENDPOINT_NAMES` + `"*"`), used only to recognize and display pre-existing
+ * operations that may have been configured via CLI even though S3 execution rejects them.
+ */
+export const ALL_ADMIN_ACCEPTED_S3_OPERATIONS = new Set<string>([
+  ...SUPPORTED_ANONYMOUS_OPERATIONS,
   "HeadBucket",
   "GetBucketLocation",
   "GetBucketVersioning",
   "GetBucketAcl",
-  "GetObjectTagging",
   "ListMultipartUploads",
-  "ListParts",
-] as const;
-
-export const ANONYMOUS_WRITE_OPERATIONS = [
   "PutObject",
   "PostObject",
   "CopyObject",
@@ -126,9 +244,6 @@ export const ANONYMOUS_WRITE_OPERATIONS = [
   "UploadPartCopy",
   "CompleteMultipartUpload",
   "AbortMultipartUpload",
-] as const;
-
-export const ANONYMOUS_OWNER_OPERATIONS = [
   "CreateBucket",
   "DeleteBucket",
   "GetBucketWebsite",
@@ -143,108 +258,128 @@ export const ANONYMOUS_OWNER_OPERATIONS = [
   "GetBucketTagging",
   "PutBucketTagging",
   "DeleteBucketTagging",
-] as const;
-
-export const ALL_IMPLEMENTED_S3_OPERATIONS = new Set<string>([
-  ...ANONYMOUS_READ_OPERATIONS,
-  ...ANONYMOUS_WRITE_OPERATIONS,
-  ...ANONYMOUS_OWNER_OPERATIONS,
-  "*",
+  ANONYMOUS_WILDCARD,
 ]);
 
-const READ_OP_SET = new Set<string>(ANONYMOUS_READ_OPERATIONS);
-const WRITE_OP_SET = new Set<string>(ANONYMOUS_WRITE_OPERATIONS);
-const OWNER_OP_SET = new Set<string>(ANONYMOUS_OWNER_OPERATIONS);
+const SUPPORTED_ANON_OP_SET = new Set<string>(SUPPORTED_ANONYMOUS_OPERATIONS);
 
-export type AnonymousOperationCategory = "read" | "write" | "owner" | "wildcard" | "unknown";
+export type AnonymousOperationCategory = "read" | "wildcard" | "inactive" | "unknown";
 
 export function classifyAnonymousOperation(op: string): AnonymousOperationCategory {
-  if (op === "*") return "wildcard";
-  if (OWNER_OP_SET.has(op)) return "owner";
-  if (WRITE_OP_SET.has(op)) return "write";
-  if (READ_OP_SET.has(op)) return "read";
+  if (op === ANONYMOUS_WILDCARD) return "wildcard";
+  if (SUPPORTED_ANON_OP_SET.has(op)) return "read";
+  if (ALL_ADMIN_ACCEPTED_S3_OPERATIONS.has(op)) return "inactive";
   return "unknown";
 }
 
+export function isSupportedAnonymousOperation(op: string): boolean {
+  return op === ANONYMOUS_WILDCARD || SUPPORTED_ANON_OP_SET.has(op);
+}
+
+export function partitionAnonymousOperations(ops: string[]): {
+  active: string[];
+  inactive: string[];
+} {
+  const uniqueSorted = Array.from(new Set(ops.map((o) => String(o).trim()).filter(Boolean))).sort();
+  const active: string[] = [];
+  const inactive: string[] = [];
+  for (const op of uniqueSorted) {
+    if (isSupportedAnonymousOperation(op)) {
+      active.push(op);
+    } else {
+      inactive.push(op);
+    }
+  }
+  return { active, inactive };
+}
+
 /**
- * Validates, deduplicates, and sorts S3 operation names for Garage v3.0+
- * `BucketAnonymousAccess.allowedOperations` (matching Garage's CRDT sort + dedup).
+ * Validates, deduplicates, and sorts S3 operation names for Garage v3.0.0-beta1
+ * `BucketAnonymousAccess.allowedOperations`.
+ *
+ * Only operations actually executable anonymously in v3.0.0-beta1 (the 6 supported read
+ * operations + `"*"`) may be newly added. Pre-existing server operations passed via
+ * `existingServerOperations` may be preserved (or removed by omitting them), preventing
+ * silent mutation of CLI-configured entries while blocking new ineffective operations.
  */
-export function normalizeAnonymousOperations(ops: string[]): string[] {
+export function normalizeAnonymousOperations(
+  ops: string[],
+  existingServerOperations: string[] = []
+): string[] {
+  const existingSet = new Set(existingServerOperations.map((o) => String(o).trim()).filter(Boolean));
   const cleaned = ops.map((o) => String(o).trim()).filter(Boolean);
   for (const op of cleaned) {
-    if (!ALL_IMPLEMENTED_S3_OPERATIONS.has(op)) {
-      throw new Error(`Unsupported S3 operation for anonymous access: "${op}"`);
+    if (isSupportedAnonymousOperation(op)) continue;
+    if (existingSet.has(op) && ALL_ADMIN_ACCEPTED_S3_OPERATIONS.has(op)) continue;
+    if (ALL_ADMIN_ACCEPTED_S3_OPERATIONS.has(op)) {
+      throw new Error(
+        `Operation "${op}" cannot execute anonymously in Garage v3.0.0-beta1 (requires S3 authentication).`
+      );
     }
+    throw new Error(`Unsupported S3 operation for anonymous access: "${op}"`);
   }
   return Array.from(new Set(cleaned)).sort();
 }
 
 export interface AnonymousAccessRiskAssessment {
-  level: "none" | "read" | "write" | "critical";
+  level: "none" | "inactive_only" | "read" | "wildcard";
   hasWildcard: boolean;
-  hasOwnerOps: boolean;
-  hasWriteOps: boolean;
-  hasReadOps: boolean;
+  activeCount: number;
+  inactiveCount: number;
   requiresExplicitCheckbox: boolean;
   summary: string;
 }
 
 export function assessAnonymousAccessRisk(ops: string[]): AnonymousAccessRiskAssessment {
-  const normalized = Array.from(new Set(ops.map((o) => o.trim()).filter(Boolean)));
-  if (normalized.length === 0) {
+  const { active, inactive } = partitionAnonymousOperations(ops);
+  const total = active.length + inactive.length;
+
+  if (total === 0) {
     return {
       level: "none",
       hasWildcard: false,
-      hasOwnerOps: false,
-      hasWriteOps: false,
-      hasReadOps: false,
+      activeCount: 0,
+      inactiveCount: 0,
       requiresExplicitCheckbox: false,
-      summary: "Anonymous access is disabled (all requests require valid S3 credentials).",
+      summary: "Anonymous access is disabled (all S3 requests require valid credentials).",
     };
   }
 
-  const hasWildcard = normalized.includes("*");
-  const hasOwnerOps = normalized.some((o) => OWNER_OP_SET.has(o));
-  const hasWriteOps = normalized.some((o) => WRITE_OP_SET.has(o));
-  const hasReadOps = normalized.some((o) => READ_OP_SET.has(o));
+  const hasWildcard = active.includes(ANONYMOUS_WILDCARD);
 
-  if (hasWildcard || hasOwnerOps) {
+  if (hasWildcard) {
     return {
-      level: "critical",
-      hasWildcard,
-      hasOwnerOps,
-      hasWriteOps,
-      hasReadOps,
-      requiresExplicitCheckbox: true,
-      summary: hasWildcard
-        ? "Wildcard (*) grants unauthenticated users FULL access to all S3 operations on this bucket, including deletion and configuration changes."
-        : "Selected operations allow unauthenticated users to inspect or modify bucket ownership/configuration settings.",
-    };
-  }
-
-  if (hasWriteOps) {
-    return {
-      level: "write",
-      hasWildcard: false,
-      hasOwnerOps: false,
-      hasWriteOps: true,
-      hasReadOps,
+      level: "wildcard",
+      hasWildcard: true,
+      activeCount: active.length,
+      inactiveCount: inactive.length,
       requiresExplicitCheckbox: true,
       summary:
-        "Unauthenticated users on the network will be able to upload, overwrite, or delete objects in this bucket without credentials.",
+        'Wildcard (*) allows unauthenticated public access to all supported anonymous read operations (in Garage v3.0.0-beta1: GetObject, HeadObject, GetObjectTagging, ListObjects, ListObjectsV2, and ListParts). Write and owner operations remain blocked without credentials, but future Garage releases may expand anonymous read endpoints.',
+    };
+  }
+
+  if (active.length === 0 && inactive.length > 0) {
+    return {
+      level: "inactive_only",
+      hasWildcard: false,
+      activeCount: 0,
+      inactiveCount: inactive.length,
+      requiresExplicitCheckbox: false,
+      summary: `${inactive.length} operation(s) stored on the server are inactive in Garage v3.0.0-beta1 (they still require S3 authentication). Consider removing them so future Garage upgrades do not unexpectedly expose them.`,
     };
   }
 
   return {
     level: "read",
     hasWildcard: false,
-    hasOwnerOps: false,
-    hasWriteOps: false,
-    hasReadOps: true,
+    activeCount: active.length,
+    inactiveCount: inactive.length,
     requiresExplicitCheckbox: false,
     summary:
-      "Selected read operations will be publicly accessible without S3 authentication.",
+      inactive.length > 0
+        ? `Selected read operations (${active.join(", ")}) will be publicly accessible without S3 credentials. Note: ${inactive.length} additional operation(s) stored on the bucket remain inactive in Garage v3.0.0-beta1.`
+        : `Selected read operations (${active.join(", ")}) will be publicly accessible without S3 credentials.`,
   };
 }
 
@@ -323,7 +458,10 @@ export async function executeVerifiedAnonymousAccessSave(params: {
     return { status: "cancelled" };
   }
 
-  const normalizedNext = normalizeAnonymousOperations(params.nextOperations);
+  const normalizedNext = normalizeAnonymousOperations(
+    params.nextOperations,
+    params.baselineOperations
+  );
   const updated = await params.updateBucketAnonymousAccess(latestBucket.id, {
     allowedOperations: normalizedNext,
   });
@@ -340,35 +478,51 @@ export async function executeVerifiedAnonymousAccessSave(params: {
   return { status: "ok", updated };
 }
 
-// --- Bucket & Object Tagging (Garage v3.0.0-beta1+) ---
+// --- Bucket & Object Tagging (Garage v3.0.0-beta1) ---
 
-export const MAX_BUCKET_TAGS = 50;
+/** Garage v3.0.0-beta1 S3 PutBucketTagging limit (`BUCKET_MAX_TAGS = 10` in `src/api/s3/tagging.rs:15`). */
+export const MAX_BUCKET_TAGS_S3 = 10;
+/** Soft Admin API guardrail (Garage Admin API accepts a TagMap directly; exceeding 10 breaks S3 PutBucketTagging round-trips). */
+export const MAX_BUCKET_TAGS_ADMIN = 50;
+export const MAX_BUCKET_TAGS = MAX_BUCKET_TAGS_ADMIN;
 export const MAX_OBJECT_TAGS = 10;
 export const MAX_TAG_KEY_LENGTH = 128;
 export const MAX_TAG_VALUE_LENGTH = 256;
 
+function createNullProtoRecord(): Record<string, string> {
+  return Object.create(null) as Record<string, string>;
+}
+
+/**
+ * Validates and normalizes a bucket tag map without mutating/trimming existing keys,
+ * using Unicode scalar-value lengths (`codePointLength`) and prototype-safe dictionaries
+ * (`Object.create(null)` + `Object.hasOwn`) so keys like `constructor` or `__proto__` are safe.
+ */
 export function normalizeBucketTagsMap(
   tags?: Record<string, string> | null
 ): Record<string, string> {
-  if (!tags || typeof tags !== "object") return {};
-  const entries = Object.entries(tags).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  if (entries.length > MAX_BUCKET_TAGS) {
-    throw new Error(`A bucket can have at most ${MAX_BUCKET_TAGS} tags.`);
+  const out = createNullProtoRecord();
+  if (!tags || typeof tags !== "object") return out;
+
+  const keys = Object.keys(tags).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  if (keys.length > MAX_BUCKET_TAGS_ADMIN) {
+    throw new Error(`A bucket can have at most ${MAX_BUCKET_TAGS_ADMIN} tags via Admin API.`);
   }
-  const out: Record<string, string> = {};
-  for (const [rawKey, rawVal] of entries) {
-    const key = String(rawKey).trim();
-    const val = String(rawVal ?? "");
-    if (!key) {
+  for (const rawKey of keys) {
+    const key = String(rawKey);
+    const val = String(tags[rawKey] ?? "");
+    if (key.length === 0) {
       throw new Error("Tag key cannot be empty.");
     }
-    if (key.length > MAX_TAG_KEY_LENGTH) {
-      throw new Error(`Tag key "${key.slice(0, 24)}..." exceeds ${MAX_TAG_KEY_LENGTH} characters.`);
+    if (codePointLength(key) > MAX_TAG_KEY_LENGTH) {
+      throw new Error(
+        `Tag key "${Array.from(key).slice(0, 24).join("")}..." exceeds ${MAX_TAG_KEY_LENGTH} characters.`
+      );
     }
-    if (val.length > MAX_TAG_VALUE_LENGTH) {
+    if (codePointLength(val) > MAX_TAG_VALUE_LENGTH) {
       throw new Error(`Tag value for "${key}" exceeds ${MAX_TAG_VALUE_LENGTH} characters.`);
     }
-    if (key in out) {
+    if (Object.hasOwn(out, key)) {
       throw new Error(`Duplicate tag key "${key}".`);
     }
     out[key] = val;
@@ -380,15 +534,13 @@ export function bucketTagsEqual(
   a?: Record<string, string> | null,
   b?: Record<string, string> | null
 ): boolean {
-  const norm = (m?: Record<string, string> | null) => {
-    if (!m || typeof m !== "object") return {};
-    const out: Record<string, string> = {};
-    for (const key of Object.keys(m).sort()) {
-      out[key] = String(m[key] ?? "");
-    }
-    return out;
+  const entries = (m?: Record<string, string> | null): Array<[string, string]> => {
+    if (!m || typeof m !== "object") return [];
+    return Object.keys(m)
+      .sort((x, y) => (x < y ? -1 : x > y ? 1 : 0))
+      .map((k) => [k, String(m[k] ?? "")]);
   };
-  return JSON.stringify(norm(a)) === JSON.stringify(norm(b));
+  return JSON.stringify(entries(a)) === JSON.stringify(entries(b));
 }
 
 export type VerifiedBucketTagsOutcome =
@@ -470,6 +622,10 @@ export type NormalizedObjectTagsResult =
   | { ok: true; tags: S3ObjectTag[] }
   | { ok: false; error: string };
 
+/**
+ * Validates S3 object tags WITHOUT trimming keys (so modifying one tag never silently
+ * rewrites another tag's exact key), using Unicode code-point counting (`codePointLength`).
+ */
 export function normalizeObjectTagsInput(tags: unknown): NormalizedObjectTagsResult {
   if (!Array.isArray(tags)) {
     return { ok: false, error: "Tags must be an array." };
@@ -481,18 +637,18 @@ export function normalizeObjectTagsInput(tags: unknown): NormalizedObjectTagsRes
   const out: S3ObjectTag[] = [];
   for (const t of tags) {
     const entry = t as { Key?: unknown; Value?: unknown } | null | undefined;
-    const key = String(entry?.Key ?? "").trim();
+    const key = String(entry?.Key ?? "");
     const val = String(entry?.Value ?? "");
-    if (!key) {
+    if (key.length === 0) {
       return { ok: false, error: "Tag key cannot be empty." };
     }
-    if (key.length > MAX_TAG_KEY_LENGTH) {
+    if (codePointLength(key) > MAX_TAG_KEY_LENGTH) {
       return {
         ok: false,
-        error: `Tag key "${key.slice(0, 24)}..." exceeds ${MAX_TAG_KEY_LENGTH} characters.`,
+        error: `Tag key "${Array.from(key).slice(0, 24).join("")}..." exceeds ${MAX_TAG_KEY_LENGTH} characters.`,
       };
     }
-    if (val.length > MAX_TAG_VALUE_LENGTH) {
+    if (codePointLength(val) > MAX_TAG_VALUE_LENGTH) {
       return {
         ok: false,
         error: `Tag value for "${key}" exceeds ${MAX_TAG_VALUE_LENGTH} characters.`,
@@ -505,4 +661,91 @@ export function normalizeObjectTagsInput(tags: unknown): NormalizedObjectTagsRes
     out.push({ Key: key, Value: val });
   }
   return { ok: true, tags: out };
+}
+
+export function objectTagsEqual(a?: S3ObjectTag[] | null, b?: S3ObjectTag[] | null): boolean {
+  const norm = (list?: S3ObjectTag[] | null): Array<[string, string]> => {
+    if (!Array.isArray(list)) return [];
+    return list
+      .map((t): [string, string] => [String(t.Key ?? ""), String(t.Value ?? "")])
+      .sort(([ka, va], [kb, vb]) => (ka !== kb ? (ka < kb ? -1 : 1) : va < vb ? -1 : va > vb ? 1 : 0));
+  };
+  return JSON.stringify(norm(a)) === JSON.stringify(norm(b));
+}
+
+export type VerifiedObjectTagsOutcome =
+  | { status: "ok"; tags: S3ObjectTag[] }
+  | { status: "cancelled" }
+  | { status: "unsupported"; reason: string }
+  | { status: "stale"; reason: string; latestTags: S3ObjectTag[] }
+  | { status: "invalid"; reason: string };
+
+/**
+ * Prevents stale full-TagSet overwrites on `PutObjectTagging` / `DeleteObjectTagging` by
+ * re-reading `GetObjectTagging` before writing and aborting if another client modified tags.
+ */
+export async function executeVerifiedObjectTagsSave(params: {
+  baselineTags: S3ObjectTag[];
+  nextTags: S3ObjectTag[];
+  signal?: AbortSignal;
+  fetchLatestTags: (
+    signal?: AbortSignal
+  ) => Promise<{ unsupported: true } | { unsupported: false; tags: S3ObjectTag[] }>;
+  saveTags: (
+    tags: S3ObjectTag[]
+  ) => Promise<{ unsupported: true } | { unsupported: false; tags: S3ObjectTag[] }>;
+}): Promise<VerifiedObjectTagsOutcome> {
+  if (params.signal?.aborted) {
+    return { status: "cancelled" };
+  }
+
+  const validated = normalizeObjectTagsInput(params.nextTags);
+  if (!validated.ok) {
+    return { status: "invalid", reason: validated.error };
+  }
+
+  let latest: { unsupported: true } | { unsupported: false; tags: S3ObjectTag[] };
+  try {
+    latest = await params.fetchLatestTags(params.signal);
+  } catch (err: unknown) {
+    const e = err as { name?: string };
+    if (params.signal?.aborted || e?.name === "AbortError") {
+      return { status: "cancelled" };
+    }
+    throw err;
+  }
+
+  if (params.signal?.aborted) {
+    return { status: "cancelled" };
+  }
+
+  if (latest.unsupported) {
+    return {
+      status: "unsupported",
+      reason: "Object tagging is not supported by this Garage server (requires Garage v3.0.0+).",
+    };
+  }
+
+  if (!objectTagsEqual(latest.tags, params.baselineTags)) {
+    return {
+      status: "stale",
+      reason:
+        "Object tags were modified by another client before saving. Latest tags have been reloaded — please review and try again.",
+      latestTags: latest.tags,
+    };
+  }
+
+  if (params.signal?.aborted) {
+    return { status: "cancelled" };
+  }
+
+  const saved = await params.saveTags(validated.tags);
+  if (saved.unsupported) {
+    return {
+      status: "unsupported",
+      reason: "Object tagging is not supported by this Garage server (requires Garage v3.0.0+).",
+    };
+  }
+
+  return { status: "ok", tags: saved.tags };
 }

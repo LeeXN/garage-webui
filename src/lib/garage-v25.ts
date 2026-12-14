@@ -27,7 +27,7 @@ function parseGarageSemver(version?: string | null): {
 export function isGarageV25Line(version?: string | null): boolean {
   const parsed = parseGarageSemver(version);
   if (!parsed) return false;
-  return parsed.major >= 3 || (parsed.major === 2 && parsed.minor >= 5);
+  return (parsed.major === 3 && parsed.minor === 0) || (parsed.major === 2 && parsed.minor >= 5);
 }
 
 /**
