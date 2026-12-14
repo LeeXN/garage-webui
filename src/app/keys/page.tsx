@@ -293,6 +293,7 @@ export default function KeysPage() {
           Page {currentPageIndex + 1}
           {keys ? ` · Showing ${keys.length} key(s)` : ""}
           {typeof keysPage?.totalCount === "number" ? ` of ${keysPage.totalCount}` : ""}
+          {" · Live pagination"}
         </div>
         <div className="flex items-center gap-2">
           <span className="text-xs text-muted-foreground">Per page</span>

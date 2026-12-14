@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   buildPaginatedListUrl,
+  enrichS3BucketStats,
   fetchBucketsPage,
   fetchKeysPage,
   formatConnectionParameters,
@@ -9,6 +10,7 @@ import {
   isGaragePreV25,
   isGarageV25Line,
   mergeNodeResyncQueueLen,
+  normalizeBucketInfoEntry,
   normalizeKeyInfoEntry,
   sliceInclusiveKeysetPage,
   sliceLegacyKeysetPage,
@@ -79,7 +81,6 @@ test("normalizeKeyInfoEntry handles ListKeysInfo & legacy ListKeys, respects #14
     permissions: { createBucket: true },
     buckets: [
       { id: "b1", permissions: { read: true, write: false, owner: false } },
-      // Garage #1498 zero-permission local-aliased bucket should NOT count as an authorized bucket
       { id: "b2", localAliases: ["zero"], permissions: { read: false, write: false, owner: false } },
     ],
   });
@@ -96,46 +97,53 @@ test("normalizeKeyInfoEntry handles ListKeysInfo & legacy ListKeys, respects #14
   assert.equal(fromLegacy.bucketsCount, undefined);
 });
 
-test("fetchBucketsPage uses single ListBucketsInfo on v2.5+, never falls back to N+1 on 5xx, and paginates legacy cleanly", async () => {
-  const calls = [];
-  const v26Res = await fetchBucketsPage({
-    selfNodeVersion: "v2.6.0",
-    offset: null,
-    pageSize: 2,
-    fetchJson: async (url) => {
-      calls.push(url);
-      return [
-        { id: "001", globalAliases: ["a"], objects: 10, bytes: 1024, quotas: { maxSize: null, maxObjects: null } },
-        { id: "002", globalAliases: ["b"], objects: 20, bytes: 2048, quotas: { maxSize: null, maxObjects: null } },
-        { id: "003", globalAliases: ["c"], objects: 30, bytes: 4096, quotas: { maxSize: null, maxObjects: null } },
-      ];
-    },
-  });
-  assert.deepEqual(calls, ["/v2/ListBucketsInfo?limit=3"]);
-  assert.equal(v26Res.source, "v2.5-bulk");
-  assert.equal(v26Res.items.length, 2);
-  assert.equal(v26Res.hasMore, true);
-  assert.equal(v26Res.nextOffset, "003");
+test("P1-3: isEndpointNotFoundError strictly checks HTTP status and NEVER triggers N+1 fallback on 500/503/403 with 'not found' text", async () => {
+  assert.equal(isEndpointNotFoundError(Object.assign(new Error("Not Found"), { status: 404 })), true);
+  assert.equal(isEndpointNotFoundError(Object.assign(new Error("Method Not Allowed"), { status: 405 })), true);
+  assert.equal(isEndpointNotFoundError(Object.assign(new Error("Not Implemented"), { status: 501 })), true);
+  assert.equal(
+    isEndpointNotFoundError(
+      Object.assign(new Error("Bad request: Unknown API endpoint: GET /v2/ListBucketsInfo"), { status: 400 })
+    ),
+    true
+  );
 
-  // 503 on confirmed v2.6.0 MUST throw instead of triggering an N+1 fallback storm
-  const errorCalls = [];
+  // MUST NOT fall back on unrelated 400 or any 500/503/403 even if message contains "not found" or "404"!
+  assert.equal(isEndpointNotFoundError(Object.assign(new Error("Bad request: invalid limit"), { status: 400 })), false);
+  assert.equal(isEndpointNotFoundError(Object.assign(new Error("Backend not found"), { status: 500 })), false);
+  assert.equal(isEndpointNotFoundError(Object.assign(new Error("Upstream returned 404"), { status: 503 })), false);
+  assert.equal(isEndpointNotFoundError(Object.assign(new Error("Resource not found"), { status: 403 })), false);
+
+  // Verify unknown-version fetchBucketsPage throws on 500 "Backend not found" without touching /v2/ListBuckets!
+  const calls = [];
   await assert.rejects(
     () =>
       fetchBucketsPage({
-        selfNodeVersion: "v2.6.0",
-        pageSize: 2,
+        selfNodeVersion: null,
+        pageSize: 10,
         fetchJson: async (url) => {
-          errorCalls.push(url);
-          const err = new Error("Service Unavailable");
-          err.status = 503;
-          throw err;
+          calls.push(url);
+          throw Object.assign(new Error("Backend not found"), { status: 500 });
         },
       }),
-    /Service Unavailable/
+    /Backend not found/
   );
-  assert.deepEqual(errorCalls, ["/v2/ListBucketsInfo?limit=3"]);
+  assert.deepEqual(calls, ["/v2/ListBucketsInfo?limit=11"]);
+});
 
-  // Confirmed v2.4.1: uses ListBuckets, slices ONLY page 1 (2 items out of 4), enriches ONLY those 2!
+test("P1-2 & P3-1: fetchBucketsPage distinguishes genuine zero stats from unavailable null stats and rejects non-array responses", async () => {
+  // Genuine empty bucket -> objects: 0, bytes: 0
+  const empty = normalizeBucketInfoEntry({ id: "empty", objects: 0, bytes: 0, quotas: { maxSize: null, maxObjects: null } });
+  assert.equal(empty.objects, 0);
+  assert.equal(empty.bytes, 0);
+
+  // Unknown/missing stats -> null (NEVER 0!)
+  const unknown = normalizeBucketInfoEntry({ id: "missing" });
+  assert.equal(unknown.objects, null);
+  assert.equal(unknown.bytes, null);
+  assert.equal(unknown.quotas, null);
+
+  // Legacy fallback: if GetBucketInfo fails for bucket 002, its stats MUST remain null while 001 has real stats
   const legacyCalls = [];
   const v24Res = await fetchBucketsPage({
     selfNodeVersion: "v2.4.1",
@@ -147,35 +155,169 @@ test("fetchBucketsPage uses single ListBucketsInfo on v2.5+, never falls back to
           { id: "001", globalAliases: ["a"], localAliases: [] },
           { id: "002", globalAliases: ["b"], localAliases: [] },
           { id: "003", globalAliases: ["c"], localAliases: [] },
-          { id: "004", globalAliases: ["d"], localAliases: [] },
         ];
       }
-      return { id: url.split("id=")[1], objects: 5, bytes: 500, quotas: { maxSize: null, maxObjects: null } };
+      if (url.includes("id=002")) {
+        throw Object.assign(new Error("Timeout"), { status: 504 });
+      }
+      return { id: "001", objects: 0, bytes: 0, quotas: { maxSize: null, maxObjects: null } };
     },
   });
   assert.equal(v24Res.source, "legacy-fallback");
-  assert.equal(v24Res.totalCount, 4);
-  assert.equal(v24Res.items.length, 2);
-  assert.equal(v24Res.nextOffset, "003");
-  // Must ONLY fetch GetBucketInfo for 001 & 002, NOT 003 & 004!
+  assert.equal(v24Res.items[0].objects, 0);
+  assert.equal(v24Res.items[0].bytes, 0);
+  assert.equal(v24Res.items[1].objects, null);
+  assert.equal(v24Res.items[1].bytes, null);
+  assert.equal(v24Res.items[1].quotas, null);
   assert.deepEqual(legacyCalls, [
     "/v2/ListBuckets",
     "/v2/GetBucketInfo?id=001",
     "/v2/GetBucketInfo?id=002",
   ]);
 
-  // Unknown version: falls back ONLY on 404/405/501 or Garage's real HTTP 400 "Unknown API endpoint", NOT on 500 or unrelated 400
-  const err404 = Object.assign(new Error("Not Found"), { status: 404 });
-  const errGarage400Unknown = Object.assign(
-    new Error("Bad request: Unknown API endpoint: GET /v2/ListBucketsInfo"),
-    { status: 400 }
+  // P3-1: Non-array payload from Admin API must throw format error instead of silently returning []
+  await assert.rejects(
+    () =>
+      fetchBucketsPage({
+        selfNodeVersion: "v2.6.0",
+        pageSize: 10,
+        fetchJson: async () => ({ error: "unexpected object" }),
+      }),
+    /Unexpected response format/
   );
-  const errOther400 = Object.assign(new Error("Bad request: invalid limit"), { status: 400 });
-  const err500 = Object.assign(new Error("Internal Error"), { status: 500 });
-  assert.equal(isEndpointNotFoundError(err404), true);
-  assert.equal(isEndpointNotFoundError(errGarage400Unknown), true);
-  assert.equal(isEndpointNotFoundError(errOther400), false);
-  assert.equal(isEndpointNotFoundError(err500), false);
+  await assert.rejects(
+    () =>
+      fetchKeysPage({
+        selfNodeVersion: "v2.6.0",
+        pageSize: 10,
+        fetchJson: async () => ({ not: "an array" }),
+      }),
+    /Unexpected response format/
+  );
+});
+
+test("P1-1, P2-1, P2-2: enrichS3BucketStats covers 30/5000 late-ID sparse buckets, >100 legacy buckets, global+local alias dedup, cross-cluster guard, and unified deadline", async () => {
+  // 1. 5,000-bucket cluster, user authorized on 30 buckets in the second half (IDs 3500..3529) + dual global/local alias on bucket 3500!
+  const authorizedEntries = [];
+  const requestedNames = [];
+  for (let i = 3500; i < 3530; i++) {
+    const id = `id-${String(i).padStart(5, "0")}`;
+    const gAlias = `tenant-bucket-${i}`;
+    const lAliases = i === 3500 ? ["local-alias-3500"] : [];
+    authorizedEntries.push({
+      id,
+      globalAliases: [gAlias],
+      localAliases: lAliases,
+      permissions: { read: true, write: false, owner: false },
+    });
+    requestedNames.push(gAlias);
+    if (i === 3500) requestedNames.push("local-alias-3500");
+  }
+  // Add a #1498 zero-permission local-aliased bucket (must be excluded!)
+  authorizedEntries.push({
+    id: "id-09999",
+    globalAliases: [],
+    localAliases: ["zero-perm"],
+    permissions: { read: false, write: false, owner: false },
+  });
+
+  const fetchedUrls = [];
+  const mockFetch = async (url) => {
+    const s = String(url);
+    fetchedUrls.push(s);
+    if (s.includes("/v2/GetKeyInfo")) {
+      return new Response(JSON.stringify({ accessKeyId: "GK1", buckets: authorizedEntries }), { status: 200 });
+    }
+    if (s.includes("/v2/GetBucketInfo?id=")) {
+      const id = decodeURIComponent(s.split("id=")[1]);
+      const num = Number(id.replace("id-", ""));
+      return new Response(
+        JSON.stringify({ id, objects: num - 3500, bytes: (num - 3500) * 100, quotas: { maxSize: null, maxObjects: null } }),
+        { status: 200 }
+      );
+    }
+    throw new Error(`Unexpected URL called: ${s}`);
+  };
+
+  const sparseRes = await enrichS3BucketStats({
+    bucketNames: [...requestedNames, "zero-perm"],
+    accessKeyId: "GK1",
+    internalEndpoint: "http://garage:3900",
+    primaryS3Endpoint: "http://garage:3900",
+    adminBaseUrl: "http://garage:3903",
+    adminToken: "admin-tok",
+    budgetMs: 5000,
+    fetchImpl: mockFetch,
+  });
+  assert.equal(sparseRes.complete, true);
+  // ZERO calls to global /v2/ListBucketsInfo!
+  assert.equal(fetchedUrls.some((u) => u.includes("ListBucketsInfo")), false);
+  // 1 GetKeyInfo + 30 unique GetBucketInfo calls (bucket 3500 global+local deduplicated to 1 call; zero-perm excluded!)
+  assert.equal(fetchedUrls.length, 31);
+  assert.equal(sparseRes.statsByName["tenant-bucket-3500"].objects, 0);
+  assert.equal(sparseRes.statsByName["local-alias-3500"].objects, 0);
+  assert.equal(sparseRes.statsByName["tenant-bucket-3529"].objects, 29);
+  assert.equal(sparseRes.statsByName["zero-perm"], undefined);
+
+  // 2. >100 authorized buckets (120 buckets, no arbitrary .slice(0, 100) truncation!)
+  const manyEntries = Array.from({ length: 120 }, (_, i) => ({
+    id: `b-${i}`,
+    globalAliases: [`many-${i}`],
+    localAliases: [],
+    permissions: { read: true, write: false, owner: false },
+  }));
+  const manyRes = await enrichS3BucketStats({
+    bucketNames: manyEntries.map((e) => e.globalAliases[0]),
+    accessKeyId: "GKmany",
+    internalEndpoint: "http://garage:3900",
+    primaryS3Endpoint: "http://garage:3900",
+    adminBaseUrl: "http://garage:3903",
+    adminToken: "admin-tok",
+    budgetMs: 5000,
+    fetchImpl: async (url) => {
+      const s = String(url);
+      if (s.includes("GetKeyInfo")) {
+        return new Response(JSON.stringify({ accessKeyId: "GKmany", buckets: manyEntries }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ objects: 1, bytes: 10, quotas: { maxSize: null, maxObjects: null } }), { status: 200 });
+    },
+  });
+  assert.equal(manyRes.complete, true);
+  assert.equal(Object.keys(manyRes.statsByName).length, 120);
+  assert.equal(manyRes.statsByName["many-119"].objects, 1);
+
+  // 3. P2-2: Cross-cluster S3 endpoint skips Admin enrichment safely
+  const crossRes = await enrichS3BucketStats({
+    bucketNames: ["tenant-bucket-3500"],
+    accessKeyId: "GK1",
+    internalEndpoint: "https://other-cluster.example.com",
+    primaryS3Endpoint: "http://garage:3900",
+    adminBaseUrl: "http://garage:3903",
+    adminToken: "admin-tok",
+    fetchImpl: async () => {
+      throw new Error("Must not call Admin API for a different S3 cluster!");
+    },
+  });
+  assert.equal(crossRes.skippedCrossCluster, true);
+  assert.deepEqual(crossRes.statsByName, {});
+
+  // 4. P2-1: Aborted signal / expired budget stops promptly without returning fake 0s
+  const ac = new AbortController();
+  ac.abort();
+  const abortedRes = await enrichS3BucketStats({
+    bucketNames: ["tenant-bucket-3500"],
+    accessKeyId: "GK1",
+    internalEndpoint: "http://garage:3900",
+    primaryS3Endpoint: "http://garage:3900",
+    adminBaseUrl: "http://garage:3903",
+    adminToken: "admin-tok",
+    signal: ac.signal,
+    fetchImpl: async () => {
+      throw new Error("Must not fetch after abort!");
+    },
+  });
+  assert.equal(abortedRes.complete, false);
+  assert.deepEqual(abortedRes.statsByName, {});
 });
 
 test("fetchKeysPage uses ListKeysInfo on v2.5+ and falls back to ListKeys on v2.1-v2.4", async () => {

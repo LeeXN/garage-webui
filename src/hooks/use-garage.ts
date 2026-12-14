@@ -407,12 +407,12 @@ export interface Bucket {
   localAliases?: any[];
   websiteAccess?: boolean;
   created?: string;
-  objects?: number;
-  bytes?: number;
+  objects?: number | null;
+  bytes?: number | null;
   quotas?: {
     maxSize: number | null;
     maxObjects: number | null;
-  };
+  } | null;
 }
 
 export interface CorsRule {
@@ -522,19 +522,29 @@ export function useBuckets(options?: { includeStats?: boolean }) {
       }
 
       if (!includeStats) {
-        return garageFetch<Bucket[]>("/v2/ListBuckets");
+        const raw = await garageFetch<unknown>("/v2/ListBuckets");
+        if (!Array.isArray(raw)) {
+          throw new Error("Unexpected response format from /v2/ListBuckets: expected an array");
+        }
+        return raw as Bucket[];
       }
 
       // Garage v2.5+: single bulk request via /v2/ListBucketsInfo (never fall back to N+1 on 5xx)
       if (isGarageV25Line(selfNodeVersion)) {
-        const bulk = await garageFetch<BucketInfo[]>("/v2/ListBucketsInfo");
-        return (Array.isArray(bulk) ? bulk : []).map(normalizeBucketInfoEntry);
+        const bulk = await garageFetch<unknown>("/v2/ListBucketsInfo");
+        if (!Array.isArray(bulk)) {
+          throw new Error("Unexpected response format from /v2/ListBucketsInfo: expected an array");
+        }
+        return (bulk as BucketInfo[]).map(normalizeBucketInfoEntry);
       }
 
       if (!isGaragePreV25(selfNodeVersion)) {
         try {
-          const bulk = await garageFetch<BucketInfo[]>("/v2/ListBucketsInfo");
-          return (Array.isArray(bulk) ? bulk : []).map(normalizeBucketInfoEntry);
+          const bulk = await garageFetch<unknown>("/v2/ListBucketsInfo");
+          if (!Array.isArray(bulk)) {
+            throw new Error("Unexpected response format from /v2/ListBucketsInfo: expected an array");
+          }
+          return (bulk as BucketInfo[]).map(normalizeBucketInfoEntry);
         } catch (err) {
           if (!isEndpointNotFoundError(err)) {
             throw err;
@@ -542,7 +552,11 @@ export function useBuckets(options?: { includeStats?: boolean }) {
         }
       }
 
-      const buckets = await garageFetch<Bucket[]>("/v2/ListBuckets");
+      const rawBuckets = await garageFetch<unknown>("/v2/ListBuckets");
+      if (!Array.isArray(rawBuckets)) {
+        throw new Error("Unexpected response format from /v2/ListBuckets: expected an array");
+      }
+      const buckets = rawBuckets as Bucket[];
       const detailedBuckets: Bucket[] = [];
       const chunkSize = 5;
       for (let i = 0; i < buckets.length; i += chunkSize) {
@@ -553,7 +567,14 @@ export function useBuckets(options?: { includeStats?: boolean }) {
                   return normalizeBucketInfoEntry({ ...b, ...info });
               } catch (e) {
                   console.warn(`Failed to fetch info for bucket ${b.id}`, e);
-                  return normalizeBucketInfoEntry(b);
+                  return normalizeBucketInfoEntry({
+                    id: b.id,
+                    globalAliases: b.globalAliases,
+                    localAliases: b.localAliases,
+                    objects: undefined,
+                    bytes: undefined,
+                    quotas: undefined,
+                  });
               }
           }));
           detailedBuckets.push(...results);

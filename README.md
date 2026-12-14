@@ -89,6 +89,7 @@ The application can be configured using environment variables:
 | `SEARCH_INDEX_LIST_REQUESTS_PER_SECOND` | Rate limit for background `ListObjectsV2` requests during index builds. | No (`5`) |
 | `SEARCH_SCAN_MAX_PAGES_PER_REQUEST` | Max S3 pages scanned per live-scan HTTP request. | No (`10`) |
 | `SEARCH_SCAN_TIMEOUT_MS` | Time budget in milliseconds per live-scan HTTP request. | No (`5000`) |
+| `S3_LIST_ENRICH_TIMEOUT_MS` | Request-wide time budget in milliseconds for enriching S3 user bucket usage stats from the primary cluster's Admin API. | No (`5000`) |
 
 ### Recursive Object Search & Optional SQLite Index
 
@@ -164,14 +165,23 @@ Support for both Admin Token login and S3 Access Key login.
 | ![Login](pictures/login.png) | ![S3 Login](pictures/s3-login.png) |
 
 ### Dashboard & Cluster Status
-Monitor your Garage cluster health and status.
+Monitor your Garage cluster health, capacity, rebalancing activity, and client endpoints:
+- **Dashboard (`/`)**: Structured cluster statistics (`GetClusterStatistics` on Garage `v2.3+`, avoiding N+1 bucket queries), usable storage & metadata space summary, and live node status badges including **`Draining`** (`v2.4+`) and non-zero **`Resync`** queue counts (`v2.5+`).
+- **Cluster Management (`/cluster`)**:
+  - **Client Connection Parameters** card (`v2.5+`) displaying S3 region, S3/K2V endpoints, and addressing style with the reporting node identified.
+  - Node table with **Data Disk**, **Metadata Disk** (`v2.4+`), **Block Manager / Resync Queue** (`v2.3+` / `v2.5+`), and **`Draining`** status badges.
+  - **Node Details & Statistics** modal showing per-node connection parameters, block manager metrics (`rcEntries`, `resyncQueueLen`, `resyncErrors`), and metadata table queues (`v2.3+`).
+  - **Cluster Layout Preview / Apply / Revert** workflow (`v2.4+`): structured `ComputationStat` preview & post-apply summaries, explicit staged role & parameter diff highlighting removed nodes and `Storage → Gateway` demotions, post-apply rebalancing notices, and in-page mutual exclusion with snapshot verification.
 
 | Admin Dashboard | Cluster Status |
 |-----------------|----------------|
 | ![Dashboard](pictures/admin-dashboard.png) | ![Cluster](pictures/cluster.png) |
 
 ### Bucket Management
-Create, browse, and configure buckets.
+Create, browse, search, and configure buckets:
+- **Paginated Bucket List (`/buckets`)**: Server-side inclusive keyset pagination (`25 / 50 / 100` per page) using `GET /v2/ListBucketsInfo` on Garage `v2.5+` (with per-page fallback on `v2.1 – v2.4`). Pagination is live (not snapshot-isolated), so concurrent additions/deletions may shift page boundaries. Unavailable stats render as `—` rather than `0`.
+- **Object Browser (`/buckets/[bucketName]/browse`)**: Directory browsing with pagination (>1,000 objects), streaming uploads/downloads, and **recursive filename search** (live budgeted scan + optional persistent SQLite FTS5 index for 100k–1M+ objects).
+- **Admin Bucket Settings (`/buckets/[bucketName]/settings`)**: Quotas, global aliases, key permissions (with **`Local alias only (no permissions)`** badges for Garage `v2.4+` #1498), **Admin CORS rules**, **Lifecycle expiration rules** (disabled by default with explicit deletion risk confirmation and pre-save snapshot verification), and **Website access & routing rules** (with clear confirmation before disabling Website).
 
 | Bucket List | Bucket Settings |
 |-------------|-----------------|
@@ -182,14 +192,20 @@ Create, browse, and configure buckets.
 | ![Upload](pictures/bucket-upload-file.png) | ![Config](pictures/bucket-con-s3.png) |
 
 ### Access Control
-Manage Access Keys and permissions.
+Manage Access Keys and bucket permissions:
+- **Paginated Access Keys (`/keys`)**: Server-side inclusive keyset pagination (`25 / 50 / 100` per page) using `GET /v2/ListKeysInfo` on Garage `v2.5+` (with fallback to `/v2/ListKeys` on `v2.1 – v2.4`), surfacing key permissions (`Create Bucket` badge, active authorized bucket count) and expiration status (`Active` / `Expired`).
+- **Key Settings (`/keys/[keyId]/settings`)**: Edit key name, `Create Bucket` permission, and per-bucket `Read / Write / Owner` checkboxes with local alias visibility and zero-permission local-alias badges (`v2.4+`).
 
 | Keys Management | Create Key |
 |-----------------|------------|
 | ![Keys](pictures/keys-settings.png) | ![Create Key](pictures/create-keys.png) |
 
 ### S3 User Features
-Specialized view for S3 users with permission-aware interfaces.
+Specialized permission-aware interface for S3 Access Key logins:
+- Paginated authorized bucket list (`25 / 50 / 100` per page) with bounded-budget, on-demand per-page stats enrichment (restricted strictly to the authenticated key's authorized buckets on the primary cluster; unavailable stats display as `—`).
+- Recursive object search & streaming downloads using live S3 credential verification.
+- Bucket CORS configuration (non-destructive merge preserving third-party rules) and usage/quota view.
+- *Note (Garage `v2.5.0+`)*: S3 `(Put/Get/Delete)BucketLifecycle` API calls require `owner` permission on the target bucket.
 
 | S3 Bucket List | Create Permission | Read-Only View |
 |----------------|-------------------|----------------|

@@ -40,6 +40,7 @@ import {
     searchIndexedObjectsAsync,
 } from "@/lib/search-index";
 import { mergeS3WebUploadCorsRules } from "@/lib/garage-v23";
+import { enrichS3BucketStats } from "@/lib/garage-v25";
 import { createDownloadTicket } from "@/lib/download-ticket";
 
 const PRIVATE_NO_STORE = {
@@ -132,169 +133,43 @@ export async function POST(req: NextRequest) {
 
             case "listBuckets": {
                 const listBucketsCmd = new ListBucketsCommand({});
-                const bucketsData = await client.send(listBucketsCmd);
+                const bucketsData = await client.send(listBucketsCmd, {
+                    abortSignal: req.signal,
+                });
                 const buckets = bucketsData.Buckets?.map(b => ({
                     id: b.Name,
                     globalAlias: b.Name,
                     name: b.Name,
                     creationDate: b.CreationDate,
-                    objects: 0,
-                    bytes: 0,
-                    quotas: { maxSize: null as number | null, maxObjects: null as number | null }
+                    // Keep null when stats are not yet fetched/available so UI renders "—" instead of misleading 0
+                    objects: null as number | null,
+                    bytes: null as number | null,
+                    quotas: null as { maxSize: number | null; maxObjects: number | null } | null,
                 })) || [];
 
                 const adminTokenForList = process.env.GARAGE_ADMIN_TOKEN;
                 if (adminTokenForList && buckets.length > 0) {
                     try {
                         const garageEndpoint = (process.env.GARAGE_API_BASE_URL || "http://localhost:3903").replace(/\/+$/, "");
-                        // Resolve ONLY this key's own buckets (supports both localAliases and globalAliases)
-                        const keyRes = await fetch(
-                            `${garageEndpoint}/v2/GetKeyInfo?id=${encodeURIComponent(config.accessKeyId)}`,
-                            {
-                                headers: { "Authorization": `Bearer ${adminTokenForList}` },
-                                redirect: "manual",
-                                signal: AbortSignal.timeout(getAuthTimeoutMs()),
-                            }
+                        const budgetMs = Math.max(
+                            500,
+                            Number(process.env.S3_LIST_ENRICH_TIMEOUT_MS || getAuthTimeoutMs())
                         );
-
-                        const aliasToId = new Map<string, string>();
-                        const authorizedIds = new Set<string>();
-
-                        if (keyRes.ok) {
-                            const keyData = await keyRes.json() as {
-                                buckets?: Array<{
-                                    id: string;
-                                    globalAliases?: string[];
-                                    localAliases?: string[];
-                                    permissions?: { read?: boolean; write?: boolean; owner?: boolean };
-                                }>;
-                            };
-                            const keyBuckets = Array.isArray(keyData.buckets) ? keyData.buckets : [];
-                            // Exclude Garage #1498 zero-permission local-aliased buckets from authorized enrichment
-                            const authorizedKeyBuckets = keyBuckets.filter(
-                                (kb) =>
-                                    Boolean(kb?.id) &&
-                                    Boolean(kb.permissions?.read || kb.permissions?.write || kb.permissions?.owner)
-                            );
-                            // Map globalAliases & physical id first, then localAliases override (Garage S3 precedence)
-                            for (const kb of authorizedKeyBuckets) {
-                                authorizedIds.add(kb.id);
-                                aliasToId.set(kb.id, kb.id);
-                                kb.globalAliases?.forEach((a) => {
-                                    if (!aliasToId.has(a)) aliasToId.set(a, kb.id);
-                                });
-                            }
-                            for (const kb of authorizedKeyBuckets) {
-                                kb.localAliases?.forEach((a) => aliasToId.set(a, kb.id));
-                            }
-                        }
-
-                        const statsById = new Map<string, { objects: number; bytes: number; quotas: { maxSize: number | null; maxObjects: number | null } }>();
-                        let bulkHandled = false;
-
-                        // For large bucket lists (>25) on Garage v2.5+, use paginated /v2/ListBucketsInfo
-                        // filtered strictly to this key's authorized physical bucket IDs.
-                        if (buckets.length > 25 && authorizedIds.size > 0) {
-                            try {
-                                const pageSize = 100;
-                                let offset: string | null = null;
-                                for (let pageIdx = 0; pageIdx < 10; pageIdx++) {
-                                    const qs = new URLSearchParams({ limit: String(pageSize + 1) });
-                                    if (offset) qs.set("offset", offset);
-                                    const bulkRes = await fetch(`${garageEndpoint}/v2/ListBucketsInfo?${qs.toString()}`, {
-                                        headers: { "Authorization": `Bearer ${adminTokenForList}` },
-                                        redirect: "manual",
-                                        signal: AbortSignal.timeout(getAuthTimeoutMs()),
-                                    });
-                                    if (bulkRes.status === 404 || bulkRes.status === 405 || bulkRes.status === 501) {
-                                        // Older Garage (<v2.5): allow bounded legacy fallback below
-                                        bulkHandled = false;
-                                        break;
-                                    }
-                                    if (bulkRes.status === 400) {
-                                        const errText = await bulkRes.text().catch(() => "");
-                                        // Real Garage v2.1–v2.4 returns HTTP 400 "Unknown API endpoint"
-                                        bulkHandled = !/unknown(?:\s+api)?\s+endpoint/i.test(errText);
-                                        break;
-                                    }
-                                    if (!bulkRes.ok) {
-                                        // Server error on v2.5+: do NOT amplify load with N+1 fallback
-                                        bulkHandled = true;
-                                        break;
-                                    }
-                                    bulkHandled = true;
-                                    const pageItems = await bulkRes.json() as Array<{
-                                        id: string;
-                                        objects?: number;
-                                        bytes?: number;
-                                        quotas?: { maxSize: number | null; maxObjects: number | null };
-                                    }>;
-                                    const hasMore = pageItems.length > pageSize;
-                                    const visible = hasMore ? pageItems.slice(0, pageSize) : pageItems;
-                                    for (const info of visible) {
-                                        if (info?.id && authorizedIds.has(info.id)) {
-                                            statsById.set(info.id, {
-                                                objects: info.objects ?? 0,
-                                                bytes: info.bytes ?? 0,
-                                                quotas: info.quotas ?? { maxSize: null, maxObjects: null },
-                                            });
-                                        }
-                                    }
-                                    if (!hasMore || statsById.size >= authorizedIds.size) {
-                                        break;
-                                    }
-                                    offset = pageItems[pageSize]?.id ?? null;
-                                    if (!offset) break;
-                                }
-                            } catch {
-                                // Timeout/network error: skip N+1 fallback to avoid amplifying overload
-                                bulkHandled = true;
-                            }
-                        }
-
-                        if (!bulkHandled && aliasToId.size > 0) {
-                            // Deduplicate physical bucket IDs so a bucket with both global and local aliases
-                            // is only fetched once from GetBucketInfo.
-                            const uniqueIds = Array.from(
-                                new Set(
-                                    buckets
-                                        .map((b) => (b.name ? aliasToId.get(b.name) : undefined))
-                                        .filter((id): id is string => typeof id === "string" && id.length > 0 && !statsById.has(id))
-                                )
-                            ).slice(0, 100);
-                            const chunkSize = 5;
-                            for (let i = 0; i < uniqueIds.length; i += chunkSize) {
-                                const chunk = uniqueIds.slice(i, i + chunkSize);
-                                await Promise.all(chunk.map(async (id) => {
-                                    for (let attempt = 0; attempt < 2; attempt++) {
-                                        try {
-                                            const infoRes = await fetch(`${garageEndpoint}/v2/GetBucketInfo?id=${encodeURIComponent(id)}`, {
-                                                headers: { "Authorization": `Bearer ${adminTokenForList}` },
-                                                redirect: "manual",
-                                                signal: AbortSignal.timeout(getAuthTimeoutMs()),
-                                            });
-                                            if (infoRes.ok) {
-                                                const info = await infoRes.json();
-                                                statsById.set(id, {
-                                                    objects: info.objects ?? 0,
-                                                    bytes: info.bytes ?? 0,
-                                                    quotas: info.quotas ?? { maxSize: null, maxObjects: null },
-                                                });
-                                            }
-                                            break;
-                                        } catch {
-                                            if (attempt === 0) {
-                                                await new Promise((r) => setTimeout(r, 50));
-                                            }
-                                        }
-                                    }
-                                }));
-                            }
-                        }
-
+                        const names = buckets
+                            .map((b) => b.name)
+                            .filter((n): n is string => typeof n === "string" && n.length > 0);
+                        const { statsByName } = await enrichS3BucketStats({
+                            bucketNames: names,
+                            accessKeyId: config.accessKeyId,
+                            internalEndpoint,
+                            primaryS3Endpoint: process.env.S3_API_ENDPOINT || "http://localhost:3900",
+                            adminBaseUrl: garageEndpoint,
+                            adminToken: adminTokenForList,
+                            budgetMs,
+                            signal: req.signal,
+                        });
                         for (const b of buckets) {
-                            const id = b.name ? aliasToId.get(b.name) : undefined;
-                            const stats = id ? statsById.get(id) : undefined;
+                            const stats = b.name ? statsByName[b.name] : undefined;
                             if (stats) {
                                 b.objects = stats.objects;
                                 b.bytes = stats.bytes;
@@ -307,6 +182,52 @@ export async function POST(req: NextRequest) {
                 }
 
                 result = buckets;
+                break;
+            }
+
+            case "enrichBucketStats": {
+                const requestedNames = Array.isArray(params?.bucketNames)
+                    ? params.bucketNames
+                          .filter((n: unknown): n is string => typeof n === "string" && n.length > 0)
+                          .slice(0, 100)
+                    : [];
+                if (requestedNames.length === 0) {
+                    result = { statsByName: {}, complete: true };
+                    break;
+                }
+                // Verify S3 credentials & restrict enrichment strictly to S3-authorized buckets
+                const listBucketsCmd = new ListBucketsCommand({});
+                const bucketsData = await client.send(listBucketsCmd, {
+                    abortSignal: req.signal,
+                });
+                const allowedNames = new Set(
+                    (bucketsData.Buckets || [])
+                        .map((b) => b.Name)
+                        .filter((n): n is string => typeof n === "string" && n.length > 0)
+                );
+                const targetNames = requestedNames.filter((n: string) => allowedNames.has(n));
+
+                const adminTokenForEnrich = process.env.GARAGE_ADMIN_TOKEN;
+                if (!adminTokenForEnrich || targetNames.length === 0) {
+                    result = { statsByName: {}, complete: targetNames.length === 0 };
+                    break;
+                }
+
+                const garageEndpoint = (process.env.GARAGE_API_BASE_URL || "http://localhost:3903").replace(/\/+$/, "");
+                const budgetMs = Math.max(
+                    500,
+                    Number(process.env.S3_LIST_ENRICH_TIMEOUT_MS || getAuthTimeoutMs())
+                );
+                result = await enrichS3BucketStats({
+                    bucketNames: targetNames,
+                    accessKeyId: config.accessKeyId,
+                    internalEndpoint,
+                    primaryS3Endpoint: process.env.S3_API_ENDPOINT || "http://localhost:3900",
+                    adminBaseUrl: garageEndpoint,
+                    adminToken: adminTokenForEnrich,
+                    budgetMs,
+                    signal: req.signal,
+                });
                 break;
             }
 

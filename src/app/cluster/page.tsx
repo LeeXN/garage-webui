@@ -400,9 +400,17 @@ export default function ClusterPage() {
 
   const garageVersion = status?.nodes?.[0]?.garageVersion || "-"
   const dbEngine = status?.nodes?.[0]?.dbEngine || "-"
-  const primaryConnParams = mergedNodes
-    .map((n) => formatConnectionParameters(n.connectionParameters))
-    .find((p) => p !== null) ?? null
+  const connSources = mergedNodes
+    .map((n) => {
+      const params = formatConnectionParameters(n.connectionParameters)
+      return params ? { nodeId: n.id, hostname: n.hostname, params } : null
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null)
+  const primaryConnSource = connSources[0] ?? null
+  const primaryConnParams = primaryConnSource?.params ?? null
+  const hasMixedConnParams =
+    connSources.length > 1 &&
+    new Set(connSources.map((s) => JSON.stringify(s.params))).size > 1
   
   // Use the calculated redundancy (replication factor) from status
   let redundancyDisplay = status?.redundancy ? status.redundancy.toString() : "-"
@@ -484,12 +492,21 @@ export default function ClusterPage() {
         </Card>
       </div>
 
-      {primaryConnParams && (
+      {primaryConnParams && primaryConnSource && (
         <Card>
           <CardHeader className="pb-3">
             <CardTitle className="text-base">Client Connection Parameters</CardTitle>
             <CardDescription>
-              Reported by Garage node info for configuring S3 and K2V clients.
+              Reported by node{" "}
+              <span className="font-mono">
+                {primaryConnSource.hostname && primaryConnSource.hostname !== "-" && primaryConnSource.hostname !== "(none)"
+                  ? `${primaryConnSource.hostname} (${primaryConnSource.nodeId.substring(0, 12)}...)`
+                  : `${primaryConnSource.nodeId.substring(0, 16)}...`}
+              </span>{" "}
+              for configuring S3 and K2V clients.
+              {hasMixedConnParams
+                ? " Other nodes report differing parameters — inspect per-node details below."
+                : ""}
             </CardDescription>
           </CardHeader>
           <CardContent>

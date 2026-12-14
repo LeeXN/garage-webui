@@ -31,16 +31,27 @@ export const garageFetch = async <T>(path: string, options: RequestInit = {}): P
         window.location.reload();
       }
     }
-    let errorMessage = response.statusText;
+    let errorMessage = response.statusText || `HTTP ${response.status}`;
     let errorCode: string | undefined;
     try {
-      const errorData = await response.json();
-      errorMessage = errorData.message || errorData.error || errorMessage;
-      if (typeof errorData.code === "string") {
-        errorCode = errorData.code;
+      const rawText = await response.text();
+      if (rawText) {
+        try {
+          const errorData = JSON.parse(rawText);
+          errorMessage = errorData.message || errorData.error || errorMessage;
+          if (typeof errorData.code === "string") {
+            errorCode = errorData.code;
+          }
+        } catch {
+          // Preserve non-JSON error body text (e.g. plain-text errors from older Garage or proxies)
+          const trimmed = rawText.trim();
+          if (trimmed) {
+            errorMessage = trimmed.slice(0, 500);
+          }
+        }
       }
     } catch {
-      // ignore json parse error
+      // ignore body read error
     }
     const err = new Error(errorMessage) as Error & { status?: number; code?: string };
     err.status = response.status;

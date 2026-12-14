@@ -42,9 +42,12 @@ export function isGaragePreV25(version?: string | null): boolean {
 }
 
 /**
- * Detects an unsupported/missing endpoint HTTP error (404 / 405 / 501, or Garage's
- * HTTP 400 "Bad request: Unknown API endpoint") so fallback ONLY happens when the
- * server genuinely lacks a v2.5+ endpoint — NEVER on 500/503/timeout or bad parameters.
+ * Strictly detects an unsupported/missing endpoint HTTP error:
+ * - HTTP 404, 405, or 501
+ * - OR HTTP 400 with Garage's `"Unknown API endpoint"` message (Garage v2.1–v2.4)
+ *
+ * Never matches 5xx/403/timeout responses regardless of message text so transient failures
+ * cannot accidentally trigger a legacy N+1 fallback storm.
  */
 export function isEndpointNotFoundError(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
@@ -53,8 +56,9 @@ export function isEndpointNotFoundError(err: unknown): boolean {
     return true;
   }
   if (
+    e.status === 400 &&
     typeof e.message === "string" &&
-    /\b(unknown(?:\s+api)?\s+endpoint|not found|404)\b/i.test(e.message)
+    /unknown(?:\s+api)?\s+endpoint/i.test(e.message)
   ) {
     return true;
   }
@@ -136,14 +140,18 @@ export function sliceLegacyKeysetPage<T>(
   return sliceInclusiveKeysetPage(window, safePageSize, getId);
 }
 
+/**
+ * Normalizes a bucket entry while strictly distinguishing known zero stats (`0`)
+ * from unknown/unavailable stats (`null`) so failures never display as empty buckets.
+ */
 export function normalizeBucketInfoEntry(raw: Partial<BucketInfo> & { id: string }): Bucket {
   return {
     id: String(raw.id),
     globalAliases: Array.isArray(raw.globalAliases) ? raw.globalAliases : [],
     localAliases: Array.isArray(raw.localAliases) ? raw.localAliases : [],
-    objects: typeof raw.objects === "number" ? raw.objects : 0,
-    bytes: typeof raw.bytes === "number" ? raw.bytes : 0,
-    quotas: raw.quotas ?? { maxSize: null, maxObjects: null },
+    objects: typeof raw.objects === "number" ? raw.objects : null,
+    bytes: typeof raw.bytes === "number" ? raw.bytes : null,
+    quotas: raw.quotas !== undefined ? raw.quotas : null,
     websiteAccess: typeof raw.websiteAccess === "boolean" ? raw.websiteAccess : undefined,
     created: typeof raw.created === "string" ? raw.created : undefined,
   };
@@ -198,13 +206,20 @@ export interface PaginatedFetchResult<T> extends KeysetPageResult<T> {
   totalCount?: number;
 }
 
+function assertArrayResponse<T>(raw: unknown, endpointLabel: string): T[] {
+  if (!Array.isArray(raw)) {
+    throw new Error(`Unexpected response format from ${endpointLabel}: expected an array`);
+  }
+  return raw as T[];
+}
+
 /**
  * Fetches one page of buckets with stats:
  * - On confirmed Garage v2.5+: uses a single `GET /v2/ListBucketsInfo?limit=pageSize+1(&offset=...)`.
  *   NEVER falls back to an N+1 storm on 5xx/network errors.
- * - On confirmed Garage v2.1–v2.4 (or unknown version returning 404/405/501): uses legacy
- *   `ListBuckets`, slices the requested page FIRST, and fetches `GetBucketInfo` ONLY for the
- *   current page's items (preventing full-cluster N+1 even on older Garage servers!).
+ * - On confirmed Garage v2.1–v2.4 (or unknown version returning 404/405/501 or Garage 400 Unknown API endpoint):
+ *   uses legacy `ListBuckets`, slices the requested page FIRST, and fetches `GetBucketInfo` ONLY for the
+ *   current page's items. Individual `GetBucketInfo` failures keep `objects: null, bytes: null, quotas: null`.
  */
 export async function fetchBucketsPage(params: {
   selfNodeVersion?: string | null;
@@ -221,8 +236,9 @@ export async function fetchBucketsPage(params: {
       offset: params.offset,
       limit: pageSize + 1,
     });
-    const raw = await params.fetchJson<Array<Partial<BucketInfo> & { id: string }>>(url);
-    const normalized = (Array.isArray(raw) ? raw : []).map(normalizeBucketInfoEntry);
+    const raw = await params.fetchJson<unknown>(url);
+    const arr = assertArrayResponse<Partial<BucketInfo> & { id: string }>(raw, "/v2/ListBucketsInfo");
+    const normalized = arr.map(normalizeBucketInfoEntry);
     const page = sliceInclusiveKeysetPage(normalized, pageSize, (b) => b.id);
     return { ...page, source: "v2.5-bulk" };
   };
@@ -232,7 +248,6 @@ export async function fetchBucketsPage(params: {
   }
 
   if (!isPreV25) {
-    // Unknown version: probe v2.5 bulk endpoint once; fall back ONLY on 404/405/501
     try {
       return await tryBulk();
     } catch (err) {
@@ -242,9 +257,8 @@ export async function fetchBucketsPage(params: {
     }
   }
 
-  // Legacy path (v2.1–v2.4): fetch lightweight list, slice ONLY current page, then enrich ONLY this page!
-  const allBasic = await params.fetchJson<Bucket[]>("/v2/ListBuckets");
-  const list = Array.isArray(allBasic) ? allBasic : [];
+  const rawBasic = await params.fetchJson<unknown>("/v2/ListBuckets");
+  const list = assertArrayResponse<Bucket>(rawBasic, "/v2/ListBuckets");
   const pageSlice = sliceLegacyKeysetPage(list, params.offset, pageSize, (b) => b.id);
 
   const enriched: Bucket[] = [];
@@ -259,7 +273,15 @@ export async function fetchBucketsPage(params: {
           );
           return normalizeBucketInfoEntry({ ...b, ...info });
         } catch {
-          return normalizeBucketInfoEntry(b);
+          // Leave objects/bytes/quotas as null on failure so UI displays "—" instead of misleading 0
+          return normalizeBucketInfoEntry({
+            id: b.id,
+            globalAliases: b.globalAliases,
+            localAliases: b.localAliases,
+            objects: undefined,
+            bytes: undefined,
+            quotas: undefined,
+          });
         }
       })
     );
@@ -278,7 +300,7 @@ export async function fetchBucketsPage(params: {
 /**
  * Fetches one page of access keys:
  * - On confirmed Garage v2.5+: uses a single `GET /v2/ListKeysInfo?limit=pageSize+1(&offset=...)`.
- * - On confirmed Garage v2.1–v2.4 (or unknown version returning 404/405/501): uses legacy
+ * - On confirmed Garage v2.1–v2.4 (or unknown version returning missing-endpoint error): uses legacy
  *   `GET /v2/ListKeys` with client-side inclusive keyset slicing.
  */
 export async function fetchKeysPage(params: {
@@ -296,8 +318,9 @@ export async function fetchKeysPage(params: {
       offset: params.offset,
       limit: pageSize + 1,
     });
-    const raw = await params.fetchJson<RawListKeyEntry[]>(url);
-    const normalized = (Array.isArray(raw) ? raw : []).map(normalizeKeyInfoEntry);
+    const raw = await params.fetchJson<unknown>(url);
+    const arr = assertArrayResponse<RawListKeyEntry>(raw, "/v2/ListKeysInfo");
+    const normalized = arr.map(normalizeKeyInfoEntry);
     const page = sliceInclusiveKeysetPage(normalized, pageSize, (k) => k.id);
     return { ...page, source: "v2.5-bulk" };
   };
@@ -316,8 +339,9 @@ export async function fetchKeysPage(params: {
     }
   }
 
-  const allKeys = await params.fetchJson<RawListKeyEntry[]>("/v2/ListKeys");
-  const normalized = (Array.isArray(allKeys) ? allKeys : []).map(normalizeKeyInfoEntry);
+  const rawKeys = await params.fetchJson<unknown>("/v2/ListKeys");
+  const arr = assertArrayResponse<RawListKeyEntry>(rawKeys, "/v2/ListKeys");
+  const normalized = arr.map(normalizeKeyInfoEntry);
   const pageSlice = sliceLegacyKeysetPage(normalized, params.offset, pageSize, (k) => k.id);
 
   return {
@@ -327,6 +351,197 @@ export async function fetchKeysPage(params: {
     source: "legacy-fallback",
     totalCount: normalized.length,
   };
+}
+
+export interface S3BucketStatsEntry {
+  objects: number;
+  bytes: number;
+  quotas: { maxSize: number | null; maxObjects: number | null };
+}
+
+export function isSameEndpointOrigin(a?: string | null, b?: string | null): boolean {
+  if (!a || !b) return false;
+  try {
+    return new URL(a).origin.toLowerCase() === new URL(b).origin.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Enriches a list of S3-authorized bucket names with Garage Admin API usage stats:
+ * - Only runs when `internalEndpoint` matches the server's primary `primaryS3Endpoint` origin
+ *   (preventing cross-cluster Admin enrichment when `ALLOWED_S3_ENDPOINTS` includes other clusters).
+ * - Uses `GetKeyInfo` to resolve ONLY the authenticated key's authorized physical bucket IDs
+ *   (excluding Garage #1498 zero-permission entries, with localAlias precedence over globalAlias).
+ * - Deduplicates physical bucket IDs and queries `GetBucketInfo` directly without ever blind-scanning
+ *   the global cluster bucket list (accurate even for 30 sparse buckets in a 5,000-bucket cluster,
+ *   and with no arbitrary 100-bucket hard cap).
+ * - Enforces a single unified request-wide `budgetMs` deadline combined with `signal` so per-bucket
+ *   timeouts can never accumulate into long hangs. Un-enriched or failed buckets are omitted from
+ *   `statsByName` so callers keep `objects: null, bytes: null, quotas: null` rather than fake zeros.
+ */
+export async function enrichS3BucketStats(params: {
+  bucketNames: string[];
+  accessKeyId: string;
+  internalEndpoint: string;
+  primaryS3Endpoint?: string | null;
+  adminBaseUrl: string;
+  adminToken?: string | null;
+  budgetMs?: number;
+  chunkSize?: number;
+  signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+}): Promise<{
+  statsByName: Record<string, S3BucketStatsEntry>;
+  complete: boolean;
+  skippedCrossCluster?: boolean;
+}> {
+  const statsByName: Record<string, S3BucketStatsEntry> = {};
+  if (!params.adminToken || params.bucketNames.length === 0) {
+    return { statsByName, complete: params.bucketNames.length === 0 };
+  }
+
+  // Only enrich from the server's Garage Admin API when targeting the primary S3 cluster endpoint
+  const expectedPrimary = params.primaryS3Endpoint || "http://localhost:3900";
+  if (!isSameEndpointOrigin(params.internalEndpoint, expectedPrimary)) {
+    return { statsByName, complete: false, skippedCrossCluster: true };
+  }
+
+  const doFetch = params.fetchImpl || fetch;
+  const budgetMs = Math.max(200, params.budgetMs ?? 5000);
+  const deadline = Date.now() + budgetMs;
+  const garageEndpoint = params.adminBaseUrl.replace(/\/+$/, "");
+
+  const makeSignal = (): AbortSignal | null => {
+    if (params.signal?.aborted) return null;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return null;
+    const timeoutSig = AbortSignal.timeout(remaining);
+    return params.signal ? AbortSignal.any([params.signal, timeoutSig]) : timeoutSig;
+  };
+
+  const keySignal = makeSignal();
+  if (!keySignal) {
+    return { statsByName, complete: false };
+  }
+
+  const aliasToId = new Map<string, string>();
+  try {
+    const keyRes = await doFetch(
+      `${garageEndpoint}/v2/GetKeyInfo?id=${encodeURIComponent(params.accessKeyId)}`,
+      {
+        headers: { Authorization: `Bearer ${params.adminToken}` },
+        redirect: "manual",
+        signal: keySignal,
+      }
+    );
+    if (!keyRes.ok) {
+      return { statsByName, complete: false };
+    }
+    const keyData = (await keyRes.json()) as {
+      buckets?: Array<{
+        id: string;
+        globalAliases?: string[];
+        localAliases?: string[];
+        permissions?: { read?: boolean; write?: boolean; owner?: boolean };
+      }>;
+    };
+    const keyBuckets = Array.isArray(keyData?.buckets) ? keyData.buckets : [];
+    const authorizedKeyBuckets = keyBuckets.filter(
+      (kb) =>
+        Boolean(kb?.id) &&
+        Boolean(kb.permissions?.read || kb.permissions?.write || kb.permissions?.owner)
+    );
+    for (const kb of authorizedKeyBuckets) {
+      aliasToId.set(kb.id, kb.id);
+      kb.globalAliases?.forEach((a) => {
+        if (!aliasToId.has(a)) aliasToId.set(a, kb.id);
+      });
+    }
+    for (const kb of authorizedKeyBuckets) {
+      kb.localAliases?.forEach((a) => aliasToId.set(a, kb.id));
+    }
+  } catch {
+    return { statsByName, complete: false };
+  }
+
+  const uniqueIds = Array.from(
+    new Set(
+      params.bucketNames
+        .map((name) => aliasToId.get(name))
+        .filter((id): id is string => typeof id === "string" && id.length > 0)
+    )
+  );
+
+  const statsById = new Map<string, S3BucketStatsEntry>();
+  const chunkSize = Math.max(1, Math.min(10, params.chunkSize ?? 5));
+  let budgetExhausted = false;
+
+  for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+    if (params.signal?.aborted || Date.now() >= deadline) {
+      budgetExhausted = true;
+      break;
+    }
+    const chunk = uniqueIds.slice(i, i + chunkSize);
+    await Promise.all(
+      chunk.map(async (id) => {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const reqSig = makeSignal();
+          if (!reqSig) {
+            budgetExhausted = true;
+            return;
+          }
+          try {
+            const infoRes = await doFetch(
+              `${garageEndpoint}/v2/GetBucketInfo?id=${encodeURIComponent(id)}`,
+              {
+                headers: { Authorization: `Bearer ${params.adminToken}` },
+                redirect: "manual",
+                signal: reqSig,
+              }
+            );
+            if (infoRes.ok) {
+              const info = (await infoRes.json()) as {
+                objects?: number;
+                bytes?: number;
+                quotas?: { maxSize: number | null; maxObjects: number | null };
+              };
+              if (typeof info.objects === "number" && typeof info.bytes === "number") {
+                statsById.set(id, {
+                  objects: info.objects,
+                  bytes: info.bytes,
+                  quotas: info.quotas ?? { maxSize: null, maxObjects: null },
+                });
+              }
+            }
+            return;
+          } catch {
+            if (attempt === 0 && !params.signal?.aborted && deadline - Date.now() > 150) {
+              await new Promise((r) => setTimeout(r, 50));
+            } else {
+              return;
+            }
+          }
+        }
+      })
+    );
+  }
+
+  for (const name of params.bucketNames) {
+    const id = aliasToId.get(name);
+    const stats = id ? statsById.get(id) : undefined;
+    if (stats) {
+      statsByName[name] = stats;
+    }
+  }
+
+  const complete =
+    !budgetExhausted &&
+    uniqueIds.length > 0 &&
+    statsById.size === uniqueIds.length;
+
+  return { statsByName, complete };
 }
 
 /**

@@ -21,7 +21,7 @@ import {
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { useState, useEffect } from "react"
+import { useState, useEffect, useRef } from "react"
 import { Trash2, Plus, Settings, FolderOpen, ChevronLeft, ChevronRight } from "lucide-react"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import Link from "next/link"
@@ -37,9 +37,9 @@ interface S3BucketInfo {
     quotas: {
         maxSize: number | null
         maxObjects: number | null
-    }
-    objects: number
-    bytes: number
+    } | null
+    objects: number | null
+    bytes: number | null
 }
 
 export default function BucketsPage() {
@@ -83,14 +83,19 @@ export default function BucketsPage() {
   
   // S3 Mode State
   const [s3Buckets, setS3Buckets] = useState<S3BucketInfo[]>([])
+  const [s3PageIndex, setS3PageIndex] = useState(0)
   const [s3Loading, setS3Loading] = useState(false)
+  const [s3Enriching, setS3Enriching] = useState(false)
   const [canCreateBucket, setCanCreateBucket] = useState(false)
+  const s3EnrichAttemptedRef = useRef<Set<string>>(new Set())
 
   const [isCreateOpen, setIsCreateOpen] = useState(false)
   const [newBucketAlias, setNewBucketAlias] = useState("")
 
   useEffect(() => {
       if (mode === "S3" && s3Credentials) {
+          s3EnrichAttemptedRef.current = new Set()
+          setS3PageIndex(0)
           const fetchS3Buckets = async () => {
               setS3Loading(true)
               try {
@@ -114,9 +119,9 @@ export default function BucketsPage() {
                       globalAliases: [b.name || ""],
                       localAliases: [],
                       websiteAccess: false, 
-                      quotas: b.quotas || { maxSize: null, maxObjects: null }, 
-                      objects: b.objects || 0, 
-                      bytes: b.bytes || 0 
+                      quotas: b.quotas ?? null, 
+                      objects: typeof b.objects === "number" ? b.objects : null, 
+                      bytes: typeof b.bytes === "number" ? b.bytes : null 
                   }))
                   setS3Buckets(mappedBuckets)
               } catch (e: any) {
@@ -188,7 +193,61 @@ export default function BucketsPage() {
     }
   }
 
-  const displayBuckets = mode === "S3" ? s3Buckets : adminBuckets
+  // On-demand per-page stats enrichment for S3 buckets that exceeded the initial listBuckets time budget
+  useEffect(() => {
+    if (mode !== "S3" || !s3Credentials || s3Loading || s3Buckets.length === 0) return
+    const pageStart = s3PageIndex * pageSize
+    const visible = s3Buckets.slice(pageStart, pageStart + pageSize)
+    const missingNames = visible
+      .filter((b) => b.objects === null && b.id && !s3EnrichAttemptedRef.current.has(b.id))
+      .map((b) => b.id)
+    if (missingNames.length === 0) return
+
+    missingNames.forEach((n) => s3EnrichAttemptedRef.current.add(n))
+    const controller = new AbortController()
+    setS3Enriching(true)
+
+    fetch("/api/s3", {
+      method: "POST",
+      signal: controller.signal,
+      body: JSON.stringify({
+        action: "enrichBucketStats",
+        config: s3Credentials,
+        params: { bucketNames: missingNames },
+      }),
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (controller.signal.aborted || !data?.statsByName) return
+        const statsByName = data.statsByName as Record<
+          string,
+          { objects: number; bytes: number; quotas: { maxSize: number | null; maxObjects: number | null } }
+        >
+        if (Object.keys(statsByName).length === 0) return
+        setS3Buckets((prev) =>
+          prev.map((b) => {
+            const st = statsByName[b.id]
+            return st
+              ? { ...b, objects: st.objects, bytes: st.bytes, quotas: st.quotas }
+              : b
+          })
+        )
+      })
+      .catch(() => {
+        // Ignore abort/network errors; bucket remains marked unavailable ("—")
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setS3Enriching(false)
+        }
+      })
+
+    return () => controller.abort()
+  }, [mode, s3Credentials, s3Loading, s3Buckets, s3PageIndex, pageSize])
+
+  const s3TotalPages = Math.max(1, Math.ceil(s3Buckets.length / pageSize))
+  const s3PageBuckets = s3Buckets.slice(s3PageIndex * pageSize, (s3PageIndex + 1) * pageSize)
+  const displayBuckets = mode === "S3" ? s3PageBuckets : adminBuckets
   const isLoading =
     mode === "S3"
       ? s3Loading
@@ -271,30 +330,44 @@ export default function BucketsPage() {
                     </TableCell>
                     {mode === "ADMIN" && <TableCell>{bucket.globalAliases?.join(", ") || "-"}</TableCell>}
                     <TableCell>
-                    <div className="flex flex-col gap-1">
-                        <span>{bucket.objects ?? 0} {bucket.quotas?.maxObjects ? `/ ${bucket.quotas.maxObjects}` : ""}</span>
-                        {bucket.quotas?.maxObjects && (
-                        <div className="h-1.5 w-full bg-secondary rounded-full overflow-hidden">
-                            <div 
-                            className="h-full bg-primary" 
-                            style={{ width: `${Math.min(100, ((bucket.objects || 0) / bucket.quotas.maxObjects) * 100)}%` }}
-                            />
-                        </div>
-                        )}
-                    </div>
+                    {typeof bucket.objects === "number" ? (
+                      <div className="flex flex-col gap-1">
+                          <span>
+                            {bucket.objects.toLocaleString()}
+                            {bucket.quotas?.maxObjects ? ` / ${bucket.quotas.maxObjects.toLocaleString()}` : ""}
+                          </span>
+                          {bucket.quotas?.maxObjects && (
+                          <div className="h-1.5 w-full bg-secondary rounded-full overflow-hidden">
+                              <div 
+                              className="h-full bg-primary" 
+                              style={{ width: `${Math.min(100, (bucket.objects / bucket.quotas.maxObjects) * 100)}%` }}
+                              />
+                          </div>
+                          )}
+                      </div>
+                    ) : (
+                      <span className="text-muted-foreground" title="Usage statistics unavailable">—</span>
+                    )}
                     </TableCell>
                     <TableCell>
-                    <div className="flex flex-col gap-1">
-                        <span>{bucket.bytes ? formatBytes(bucket.bytes) : "0 B"} {bucket.quotas?.maxSize ? `/ ${formatBytes(bucket.quotas.maxSize)}` : ""}</span>
-                        {bucket.quotas?.maxSize && (
-                        <div className="h-1.5 w-full bg-secondary rounded-full overflow-hidden">
-                            <div 
-                            className="h-full bg-primary" 
-                            style={{ width: `${Math.min(100, ((bucket.bytes || 0) / bucket.quotas.maxSize) * 100)}%` }}
-                            />
-                        </div>
-                        )}
-                    </div>
+                    {typeof bucket.bytes === "number" ? (
+                      <div className="flex flex-col gap-1">
+                          <span>
+                            {formatBytes(bucket.bytes)}
+                            {bucket.quotas?.maxSize ? ` / ${formatBytes(bucket.quotas.maxSize)}` : ""}
+                          </span>
+                          {bucket.quotas?.maxSize && (
+                          <div className="h-1.5 w-full bg-secondary rounded-full overflow-hidden">
+                              <div 
+                              className="h-full bg-primary" 
+                              style={{ width: `${Math.min(100, (bucket.bytes / bucket.quotas.maxSize) * 100)}%` }}
+                              />
+                          </div>
+                          )}
+                      </div>
+                    ) : (
+                      <span className="text-muted-foreground" title="Usage statistics unavailable">—</span>
+                    )}
                     </TableCell>
                     <TableCell className="text-right">
                     <div className="flex justify-end gap-2">
@@ -329,7 +402,7 @@ export default function BucketsPage() {
         </Table>
       </div>
 
-      {mode === "ADMIN" && (
+      {mode === "ADMIN" ? (
         <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
           <div className="text-xs text-muted-foreground">
             Page {currentPageIndex + 1}
@@ -337,6 +410,7 @@ export default function BucketsPage() {
             {typeof adminBucketsPage?.totalCount === "number"
               ? ` of ${adminBucketsPage.totalCount}`
               : ""}
+            {" · Live pagination"}
           </div>
           <div className="flex items-center gap-2">
             <span className="text-xs text-muted-foreground">Per page</span>
@@ -380,6 +454,51 @@ export default function BucketsPage() {
             </Button>
           </div>
         </div>
+      ) : (
+        s3Buckets.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
+            <div className="text-xs text-muted-foreground">
+              Page {s3PageIndex + 1} of {s3TotalPages} · Showing {s3PageBuckets.length} of{" "}
+              {s3Buckets.length} bucket(s)
+              {s3Enriching ? " · Loading stats..." : ""}
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-muted-foreground">Per page</span>
+              <Select
+                value={String(pageSize)}
+                onValueChange={(val) => {
+                  setPageSize(Number(val))
+                  setS3PageIndex(0)
+                }}
+              >
+                <SelectTrigger className="h-8 w-[78px] text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="25">25</SelectItem>
+                  <SelectItem value="50">50</SelectItem>
+                  <SelectItem value="100">100</SelectItem>
+                </SelectContent>
+              </Select>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={s3PageIndex === 0}
+                onClick={() => setS3PageIndex((p) => Math.max(0, p - 1))}
+              >
+                <ChevronLeft className="h-4 w-4 mr-1" /> Previous
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={s3PageIndex + 1 >= s3TotalPages}
+                onClick={() => setS3PageIndex((p) => Math.min(s3TotalPages - 1, p + 1))}
+              >
+                Next <ChevronRight className="h-4 w-4 ml-1" />
+              </Button>
+            </div>
+          </div>
+        )
       )}
     </div>
   )
