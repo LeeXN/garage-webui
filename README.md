@@ -8,10 +8,11 @@ Because Garage evolves its Admin API across minor and major releases, **`main` a
 
 | Garage Version | Recommended Branch | Release Tag(s) | Admin API & Feature Notes |
 |----------------|--------------------|----------------|---------------------------|
-| **v2.3.x** *(Latest supported)* | `main` *(maintenance branch `garage-v2.3` created on release)* | *(pending release)* | Admin API CORS & Lifecycle rules (with expiration deletion confirmation), Website routing rules, structured `GetClusterStatistics`, structured `GetNodeStatistics` (block manager & table stats). Backward-compatible with v2.1/v2.2. |
+| **v2.4.0 – v2.4.1** *(Latest supported)* | `main` *(maintenance branch `garage-v2.4` created on release)* | *(pending release)* | Garage `v2.4.1` has no Admin API changes vs `v2.4.0`; adds structured layout preview/apply computation statistics (`PreviewClusterLayoutChanges` / `ApplyClusterLayout`), node `draining` status & `metadataPartition` disk usage, and zero-permission local-alias handling (#1498). Backward-compatible with v2.1–v2.3. |
+| **v2.3.x** | `garage-v2.3` | `v2.3.0-20261214` | Admin API CORS & Lifecycle rules (with expiration deletion confirmation), Website routing rules, structured `GetClusterStatistics`, structured `GetNodeStatistics` (block manager & table stats). |
 | **v2.1.x – v2.2.x** | `garage-v2.1` | `v2.1.0-20261214` | Garage `v2.2.0` has no Admin API v2 schema changes vs `v2.1.0`; includes recursive object search & optional SQLite FTS5 indexing. |
 | **v2.1.0** *(Legacy tag)* | `garage-v2.1` | `v2.1.0-20251211` | Initial Garage `v2.1.0` WebUI release (prior to recursive object search). |
-| **v2.4.x / v2.5.x–v2.6.x / v3.0.x** | *(Tracked via Issues [#3](https://github.com/LeeXN/garage-webui/issues/3), [#4](https://github.com/LeeXN/garage-webui/issues/4), [#5](https://github.com/LeeXN/garage-webui/issues/5))* | — | Upcoming dedicated adaptation branches (`garage-v2.4`, `garage-v2.5`, `garage-v3.0`). |
+| **v2.5.x–v2.6.x / v3.0.x** | *(Tracked via Issues [#4](https://github.com/LeeXN/garage-webui/issues/4), [#5](https://github.com/LeeXN/garage-webui/issues/5))* | — | Upcoming dedicated adaptation branches (`garage-v2.5`, `garage-v3.0`). |
 
 > Maintenance branches (`garage-v*`) receive essential bug fixes and security fixes without backporting newer Garage API features. If you run a pinned Garage version in production, checkout the matching `garage-v*` branch or pull the matching release tag.
 
@@ -145,6 +146,12 @@ services:
       - ./search-index:/data/search-index
       - ./search-index.json:/run/secrets/search-index.json:ro
 ```
+
+### Cluster Layout Operations (Garage Operational Constraint)
+
+Within a single WebUI page, cluster layout actions (`UpdateClusterLayout`, `PreviewClusterLayoutChanges`, `ApplyClusterLayout`, and `RevertClusterLayout`) are serialized with an in-page lock and verified against the latest staged snapshot before applying or reverting.
+
+> **Important:** Because Garage's Admin API does not provide a distributed lock across independent clients, **do not run concurrent cluster layout modifications from multiple browser tabs, multiple WebUI instances, or `garage layout` CLI sessions at the same time**. Always perform cluster layout edits sequentially from one operator session and wait for node `Draining` and `Resync Queue` synchronization to complete before shutting down removed or gateway-converted nodes.
 
 ## Features
 

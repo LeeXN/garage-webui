@@ -6,11 +6,13 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Switch } from "@/components/ui/switch"
+import { Badge } from "@/components/ui/badge"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { useParams } from "next/navigation"
 import { toast } from "sonner"
 import { Save } from "lucide-react"
 import { useState, useEffect } from "react"
+import { isZeroPermissionAliasedBucket } from "@/lib/garage-v24"
 
 export default function KeySettingsPage() {
   const params = useParams()
@@ -62,11 +64,6 @@ export default function KeySettingsPage() {
   const handlePermissionChange = async (bucketId: string, type: 'read' | 'write' | 'owner', checked: boolean) => {
     if (!key) return
 
-    // Find current permissions for this bucket from the key info
-    const currentBucketPerms = key.buckets.find(b => b.id === bucketId)?.permissions || { read: false, write: false, owner: false }
-    
-    const newPerms = { ...currentBucketPerms, [type]: checked }
-    
     try {
         if (checked) {
             await allowKey.mutateAsync({
@@ -160,12 +157,26 @@ export default function KeySettingsPage() {
               {allBuckets?.map((bucket: any) => {
                 const keyBucketInfo = key.buckets.find(b => b.id === bucket.id)
                 const perms = keyBucketInfo?.permissions || { read: false, write: false, owner: false }
+                const localAliases = keyBucketInfo?.localAliases || []
+                const zeroPermAliased = isZeroPermissionAliasedBucket(keyBucketInfo)
                 
                 return (
                 <TableRow key={bucket.id}>
                   <TableCell>
-                    <div className="font-medium">{bucket.globalAliases?.[0] || bucket.id.substring(0, 12)}</div>
+                    <div className="font-medium flex items-center gap-2 flex-wrap">
+                      <span>{bucket.globalAliases?.[0] || bucket.id.substring(0, 12)}</span>
+                      {zeroPermAliased && (
+                        <Badge variant="outline" className="text-[10px] font-normal text-muted-foreground">
+                          Local alias only (no permissions)
+                        </Badge>
+                      )}
+                    </div>
                     <div className="text-xs text-muted-foreground font-mono">{bucket.id}</div>
+                    {localAliases.length > 0 && (
+                      <div className="text-[11px] text-muted-foreground mt-0.5">
+                        Local aliases: {localAliases.join(", ")}
+                      </div>
+                    )}
                   </TableCell>
                   <TableCell className="text-center">
                     <input 

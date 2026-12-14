@@ -263,11 +263,28 @@ export default function Dashboard() {
                   <TableCell>{node.partitions !== null ? node.partitions : "-"}</TableCell>
                   <TableCell>{node.capacity ? formatBytes(node.capacity) : "-"}</TableCell>
                   <TableCell>{node.dataPartition ? formatBytes(fsUsed) : "-"}</TableCell>
-                  <TableCell>{node.dataPartition ? formatBytes(displayAvailable) : "-"}</TableCell>
                   <TableCell>
-                    <Badge variant={node.isUp ? "default" : "destructive"}>
-                      {node.isUp ? "Up" : "Down"}
-                    </Badge>
+                    {node.dataPartition ? formatBytes(displayAvailable) : "-"}
+                    {node.metadataPartition && typeof node.metadataPartition.available === "number" && (
+                      <div className="text-[11px] text-muted-foreground">
+                        Meta: {formatBytes(node.metadataPartition.available)} free
+                      </div>
+                    )}
+                  </TableCell>
+                  <TableCell>
+                    <div className="flex flex-wrap items-center gap-1">
+                      <Badge variant={node.isUp ? "default" : "destructive"}>
+                        {node.isUp ? "Up" : "Down"}
+                      </Badge>
+                      {node.draining && (
+                        <Badge
+                          variant="outline"
+                          className="border-amber-500/60 text-amber-700 dark:text-amber-400 text-[10px]"
+                        >
+                          Draining
+                        </Badge>
+                      )}
+                    </div>
                   </TableCell>
                 </TableRow>
               )})}

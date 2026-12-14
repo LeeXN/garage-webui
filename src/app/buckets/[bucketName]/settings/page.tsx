@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
+import { Badge } from "@/components/ui/badge"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { useState, useEffect } from "react"
@@ -18,6 +19,7 @@ import { AdminBucketCorsCard } from "@/components/admin-bucket-cors-card"
 import { AdminBucketLifecycleCard } from "@/components/admin-bucket-lifecycle-card"
 import { AdminBucketWebsiteCard } from "@/components/admin-bucket-website-card"
 import { detectGarageAdminCapabilities } from "@/lib/garage-v23"
+import { isZeroPermissionAliasedBucket } from "@/lib/garage-v24"
 
 export default function BucketSettingsPage() {
   const { mode, s3Credentials } = useAuth()
@@ -381,12 +383,26 @@ function AdminBucketSettings({ bucketIdOrAlias }: { bucketIdOrAlias: string }) {
                 // Check if this key has permissions for the current bucket
                 const bucketKeyInfo = bucket.keys.find(k => k.accessKeyId === key.id)
                 const perms = bucketKeyInfo?.permissions || { read: false, write: false, owner: false }
+                const localAliases = bucketKeyInfo?.bucketLocalAliases || []
+                const zeroPermAliased = isZeroPermissionAliasedBucket(bucketKeyInfo)
                 
                 return (
                 <TableRow key={key.id}>
                   <TableCell>
-                    <div className="font-medium">{key.name || "Unnamed Key"}</div>
+                    <div className="font-medium flex items-center gap-2 flex-wrap">
+                      <span>{key.name || "Unnamed Key"}</span>
+                      {zeroPermAliased && (
+                        <Badge variant="outline" className="text-[10px] font-normal text-muted-foreground">
+                          Local alias only (no permissions)
+                        </Badge>
+                      )}
+                    </div>
                     <div className="text-xs text-muted-foreground font-mono">{key.id.substring(0, 12)}...</div>
+                    {localAliases.length > 0 && (
+                      <div className="text-[11px] text-muted-foreground mt-0.5">
+                        Local aliases: {localAliases.join(", ")}
+                      </div>
+                    )}
                   </TableCell>
                   <TableCell className="text-center">
                     <input 
