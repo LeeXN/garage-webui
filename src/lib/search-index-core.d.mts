@@ -81,6 +81,8 @@ export function resolvePhysicalBucketIdCore(params: {
   bucketId: string;
   permissions: { read: boolean; write: boolean; owner: boolean };
   readableBucketIds: string[];
+  anyWriteOrOwner: boolean;
+  createBucketPermission: boolean;
 } | null>;
 export function computePrefixUpperBound(prefix: string): string | null;
 export function escapeFts5LiteralPhrase(foldedQuery: string): string;
@@ -142,3 +144,38 @@ export function buildBucketIndexGeneration(
     verifyBucketIdentity?: (stage: "pre-build" | "pre-publish") => Promise<void>;
   }
 ): Promise<{ skipped: boolean; reason?: string; manifest?: BucketIndexManifest; pagesFetched?: number }>;
+
+export interface QueryWorkerPool {
+  enqueue(
+    options: {
+      scope: IndexScopeLike;
+      query: string;
+      prefix?: string;
+      limit?: number;
+      generation?: string;
+      lastId?: number;
+      rootDir: string;
+      maxShortQueryScanRows: number;
+    },
+    params?: {
+      signal?: AbortSignal;
+      timeoutMs?: number;
+      maxQueue?: number;
+    }
+  ): Promise<IndexQueryResult>;
+  shutdown(): Promise<void>;
+  getStats(): {
+    liveWorkers: number;
+    maxConcurrentWorkers: number;
+    spawnCount: number;
+    queued: number;
+    hasInFlight: boolean;
+    isTerminating: boolean;
+  };
+}
+
+export function createQueryWorkerPool(options?: {
+  resolveCorePath?: () => string | null;
+  createWorker?: (corePath: string) => import("node:worker_threads").Worker;
+  makeError?: (message: string, status: number, code: string) => Error;
+}): QueryWorkerPool;

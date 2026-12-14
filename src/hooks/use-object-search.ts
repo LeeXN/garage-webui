@@ -214,6 +214,21 @@ export function useObjectSearch({
       const isStaleRequest = () =>
         controller.signal.aborted || abortRef.current !== controller
 
+      const syncPageCursors = () => {
+        setPageCursors((prev) => {
+          const copy = opts.resetHistory
+            ? [capturedFirstPageCursor]
+            : prev.slice(0, opts.targetPage)
+          if (!opts.resetHistory && opts.targetPage === 1 && capturedFirstPageCursor && !copy[0]) {
+            copy[0] = capturedFirstPageCursor
+          }
+          if (!isDone && lastNextCursor) {
+            copy[opts.targetPage] = lastNextCursor
+          }
+          return copy
+        })
+      }
+
       try {
         while (collected.length < PAGE_SIZE) {
           if (isStaleRequest()) {
@@ -247,7 +262,7 @@ export function useObjectSearch({
             throw new Error(data.error || res.statusText)
           }
 
-          if (opts.resetHistory && !capturedFirstPageCursor && typeof data.firstPageCursor === "string") {
+          if (!capturedFirstPageCursor && typeof data.firstPageCursor === "string") {
             capturedFirstPageCursor = data.firstPageCursor
           }
 
@@ -270,34 +285,25 @@ export function useObjectSearch({
           setComplete(isDone)
           setNextCursor(lastNextCursor)
 
+          // Update pagination history after EVERY completed batch so cancelling mid-scan
+          // or hitting a later batch error never drops firstPageCursor or next page start cursor.
+          syncPageCursors()
+
           if (isDone || !lastNextCursor) {
             break
           }
 
           batchCursor = lastNextCursor
         }
-
-        if (isStaleRequest()) {
-          return
-        }
-
-        // Preserve pinned generation cursor for Page 1 AND record Page N+1 start cursor
-        setPageCursors((prev) => {
-          const copy = opts.resetHistory
-            ? [capturedFirstPageCursor]
-            : prev.slice(0, opts.targetPage)
-          if (!isDone && lastNextCursor) {
-            copy[opts.targetPage] = lastNextCursor
-          }
-          return copy
-        })
       } catch (err: unknown) {
-        if (isStaleRequest()) {
-          return
-        }
         const e = err as { name?: string; message?: string }
         if (e?.name === "AbortError") {
-          setWasCancelled(true)
+          if (abortRef.current === controller) {
+            setWasCancelled(true)
+          }
+          return
+        }
+        if (isStaleRequest()) {
           return
         }
         const msg = e?.message || "Search failed"

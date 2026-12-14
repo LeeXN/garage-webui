@@ -501,6 +501,14 @@ export async function POST(req: NextRequest) {
                         signal: req.signal,
                     });
 
+                    const firstPageCursor = signSearchCursor({
+                        version: 1,
+                        kind: "scan",
+                        scopeHash: scanScopeHash,
+                        scannedObjects: 0,
+                        expiresAt: sessionExpiresAt,
+                    });
+
                     const nextCursor = !scanRes.complete
                         ? signSearchCursor({
                             version: 1,
@@ -531,6 +539,7 @@ export async function POST(req: NextRequest) {
                         {
                             mode: "scan",
                             items: scanItems,
+                            firstPageCursor,
                             nextCursor,
                             complete: scanRes.complete,
                             scannedObjects: scanRes.scannedObjects,

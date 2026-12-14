@@ -86,7 +86,11 @@ The application can be configured using environment variables:
 The Bucket Browser includes recursive filename search (case-insensitive substring matching, scoped to either the entire bucket or the current folder, with direct streaming downloads):
 
 - **Default (Live Scan)**: Works out of the box for any bucket using budgeted, flat `ListObjectsV2` pagination with signed continuation cursors.
-- **Optional Persistent SQLite FTS5 Index** (recommended for buckets with 100k–1M+ objects): Run the bundled standalone index worker (`node scripts/index-worker.mjs`) sharing the `SEARCH_INDEX_DIR` volume and a read-only `SEARCH_INDEX_CONFIG_FILE`:
+- **Optional Persistent SQLite FTS5 Index** (recommended for buckets with 100k–1M+ objects): Run the bundled standalone index worker (`node scripts/index-worker.mjs`) sharing the `SEARCH_INDEX_DIR` volume and a read-only `SEARCH_INDEX_CONFIG_FILE`.
+
+> **Security & Deployment Constraints for Persistent Indexing:**
+> - **Single-Cluster Endpoint Alignment**: `GARAGE_API_BASE_URL` (Admin API) and `S3_API_ENDPOINT` (internal S3 API) configured on both WebUI and `index-worker` must point to the **same** Garage cluster. Always configure `S3_API_ENDPOINT` explicitly when enabling indexing, and do not allow WebUI or worker to fall back to arbitrary client-supplied endpoints.
+> - **Dedicated Single-Bucket Read-Only Keys**: Each indexed bucket in `SEARCH_INDEX_CONFIG_FILE` must use its own dedicated Access Key granted **only** `read` permission on that single physical `bucketId` (no `write`, `owner`, or `createBucket` permissions, and no read access to other buckets). Do not broaden a worker key's permissions while indexing is active; the worker refuses to build if any of these checks fail.
 
 ```json
 {

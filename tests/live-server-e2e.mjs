@@ -398,10 +398,9 @@ async function main() {
         {
           bucketId: cluster.bucketIdA,
           bucketName: "backups",
-          accessKeyId: rwConfig.accessKeyId,
-          secretAccessKey: rwConfig.secretAccessKey,
+          accessKeyId: roConfig.accessKeyId,
+          secretAccessKey: roConfig.secretAccessKey,
           region: "garage",
-          endpoint: cluster.s3Endpoint,
           enabled: true,
         },
       ],
@@ -469,6 +468,7 @@ async function main() {
     let firstExpiresAt = null;
     let firstScanItem = null;
     let firstScanCursor = null;
+    let firstScanPage1Cursor = null;
     let scanCalls = 0;
     while (scanCalls++ < 10) {
       const res = await postS3({
@@ -480,6 +480,10 @@ async function main() {
       assert.equal(res.headers.get("cache-control"), "private, no-store");
       const data = await res.json();
       assert.equal(data.mode, "scan");
+      if (!firstScanPage1Cursor) {
+        assert.ok(typeof data.firstPageCursor === "string" && data.firstPageCursor.length > 0, "Live Scan must return pinned firstPageCursor");
+        firstScanPage1Cursor = data.firstPageCursor;
+      }
       if (!firstScanItem && data.items.length > 0) {
         firstScanItem = data.items[0];
         assert.ok(firstScanItem.downloadRef, "Live Scan items must carry signed downloadRef when Admin API is configured");
@@ -582,6 +586,18 @@ async function main() {
     assert.equal(idxData.items.length, 1);
     assert.ok(idxData.items[0].downloadRef, "Indexed result must include signed downloadRef");
     assert.ok(idxData.firstPageCursor, "Indexed search must return pinned firstPageCursor for Previous Page");
+
+    // P2: Returning to Page 1 of an earlier Live Scan using its firstPageCursor stays pinned to mode="scan"
+    // even though the SQLite index is now ready and mode="auto" is requested!
+    const pinnedScanPage1 = await (
+      await postS3({
+        action: "search",
+        config: rwConfig,
+        params: { bucket: "backups", query: "report", mode: "auto", limit: 100, cursor: firstScanPage1Cursor },
+      })
+    ).json();
+    assert.equal(pinnedScanPage1.mode, "scan", "Live Scan firstPageCursor must stay pinned to scan even after index becomes ready");
+    assert.equal(pinnedScanPage1.items.length, 100);
 
     // P1: Test firstPageCursor stays pinned to generation-000001 even after generation-000002 publishes!
     cluster.putObj(cluster.bucketIdA, "extra/Annual_Report_Gen2.pdf", "gen2 content", '"etag-gen2"');

@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { Worker } from "node:worker_threads";
 import { ListObjectsV2Command } from "@aws-sdk/client-s3";
 
 export const SCHEMA_VERSION = 1;
@@ -123,6 +124,10 @@ export async function resolvePhysicalBucketIdCore({
     const readableBucketIds = buckets
       .filter((b) => b && b.id && Boolean(b.permissions?.read))
       .map((b) => String(b.id));
+    const anyWriteOrOwner = buckets.some(
+      (b) => Boolean(b?.permissions?.write || b?.permissions?.owner)
+    );
+    const createBucketPermission = Boolean(keyData?.permissions?.createBucket);
 
     return {
       bucketId: String(matched.id),
@@ -132,6 +137,8 @@ export async function resolvePhysicalBucketIdCore({
         owner: Boolean(matched.permissions?.owner),
       },
       readableBucketIds,
+      anyWriteOrOwner,
+      createBucketPermission,
     };
   } catch {
     return null;
@@ -1030,4 +1037,359 @@ export async function buildBucketIndexGeneration(scope, s3Client, options = {}) 
   } finally {
     releaseLock();
   }
+}
+
+// --- Persistent single-in-flight Worker Thread pool for off-main-thread SQLite queries ---
+
+export const DEFAULT_QUERY_WORKER_BOOTSTRAP = `
+const { parentPort, workerData } = require("node:worker_threads");
+const { pathToFileURL } = require("node:url");
+const corePromise = import(pathToFileURL(workerData.corePath).href);
+parentPort.on("message", async (msg) => {
+  const { id, options } = msg || {};
+  try {
+    const { querySearchIndex } = await corePromise;
+    const result = querySearchIndex(options);
+    parentPort.postMessage({ id, result });
+  } catch (err) {
+    parentPort.postMessage({
+      id,
+      result: {
+        ok: false,
+        reason: "INDEX_CORRUPT_OR_UNREADABLE",
+        error: err && err.message ? err.message : String(err),
+      },
+    });
+  }
+});
+`;
+
+function defaultResolveCoreModulePath() {
+  const cwd = process.cwd();
+  const segments = ["src", "lib", "search-index-core.mjs"];
+  const candidates = [
+    path.join(cwd, ...segments),
+    path.join(cwd, "..", "..", ...segments),
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+function defaultMakeError(message, status, code) {
+  const err = new Error(message);
+  err.status = status;
+  err.code = code;
+  return err;
+}
+
+/**
+ * Creates a single-in-flight persistent Worker Thread query pool with:
+ * - bounded FIFO queue
+ * - absolute enqueue-time deadline (no 16x queue wait accumulation)
+ * - serialized worker.terminate() before respawning next worker (prevents thread pile-up)
+ * - strict current-worker identity guard on error/exit (prevents error->exit double-handling
+ *   from failing the next queued query, and handles unexpected exit(0) cleanly).
+ */
+export function createQueryWorkerPool(poolOptions = {}) {
+  const resolveCorePath = poolOptions.resolveCorePath || defaultResolveCoreModulePath;
+  const createWorker = typeof poolOptions.createWorker === "function" ? poolOptions.createWorker : null;
+  const makeError = poolOptions.makeError || defaultMakeError;
+
+  const state = {
+    worker: null,
+    terminating: null,
+    nextId: 1,
+    inFlight: null,
+    queue: [],
+    liveWorkerSet: new Set(),
+    maxConcurrentWorkers: 0,
+    spawnCount: 0,
+  };
+
+  function cleanupTask(task) {
+    if (task.timer) {
+      clearTimeout(task.timer);
+      task.timer = null;
+    }
+    if (task.signal && task.onAbort) {
+      task.signal.removeEventListener("abort", task.onAbort);
+      task.onAbort = undefined;
+    }
+  }
+
+  function finishWorkerShutdown(worker, shouldDispatch = true) {
+    if (!worker) {
+      if (shouldDispatch && !state.terminating) {
+        dispatchNext();
+      }
+      return state.terminating || Promise.resolve();
+    }
+
+    worker.removeAllListeners("message");
+    worker.removeAllListeners("error");
+    worker.removeAllListeners("exit");
+    worker.on("error", () => {});
+
+    const prev = state.terminating || Promise.resolve();
+    const termPromise = prev
+      .catch(() => {})
+      .then(async () => {
+        try {
+          await worker.terminate();
+        } catch {
+          // ignore termination errors
+        } finally {
+          state.liveWorkerSet.delete(worker);
+        }
+      })
+      .finally(() => {
+        if (state.terminating === termPromise) {
+          state.terminating = null;
+          if (shouldDispatch) {
+            dispatchNext();
+          }
+        }
+      });
+
+    state.terminating = termPromise;
+    return termPromise;
+  }
+
+  function killCurrentWorker(shouldDispatch = true) {
+    const w = state.worker;
+    state.worker = null;
+    return finishWorkerShutdown(w, shouldDispatch);
+  }
+
+  function ensureWorker() {
+    if (state.worker) return state.worker;
+    if (state.terminating) return null;
+
+    const corePath = resolveCorePath();
+    if (!corePath) return null;
+
+    const worker = createWorker
+      ? createWorker(corePath)
+      : new Worker(DEFAULT_QUERY_WORKER_BOOTSTRAP, {
+          eval: true,
+          workerData: { corePath },
+        });
+    worker.unref();
+
+    state.liveWorkerSet.add(worker);
+    state.spawnCount += 1;
+    if (state.liveWorkerSet.size > state.maxConcurrentWorkers) {
+      state.maxConcurrentWorkers = state.liveWorkerSet.size;
+    }
+
+    let exited = false;
+
+    worker.on("message", (msg) => {
+      if (state.worker !== worker) return;
+      const active = state.inFlight;
+      if (!active || active.id !== msg?.id) return;
+      state.inFlight = null;
+      cleanupTask(active);
+      if (!active.settled) {
+        active.settled = true;
+        active.resolve(msg.result);
+      }
+      dispatchNext();
+    });
+
+    const handleWorkerCrash = (reason) => {
+      // Only handle events for the currently active worker instance so an old worker's
+      // error -> exit sequence can never tear down a newly spawned worker or its inFlight task.
+      if (state.worker !== worker) return;
+
+      state.worker = null;
+      const active = state.inFlight;
+      if (active) {
+        state.inFlight = null;
+        cleanupTask(active);
+        if (!active.settled) {
+          active.settled = true;
+          active.resolve({ ok: false, reason: "INDEX_WORKER_UNAVAILABLE", error: reason });
+        }
+      }
+
+      if (!exited) {
+        void finishWorkerShutdown(worker, true);
+      } else {
+        state.liveWorkerSet.delete(worker);
+        dispatchNext();
+      }
+    };
+
+    worker.on("error", (err) => {
+      handleWorkerCrash(`Search index worker error: ${err?.message || String(err)}`);
+    });
+
+    worker.on("exit", (code) => {
+      exited = true;
+      state.liveWorkerSet.delete(worker);
+      handleWorkerCrash(
+        code !== 0
+          ? `Search index worker exited with code ${code}`
+          : "Search index worker exited unexpectedly with code 0"
+      );
+    });
+
+    state.worker = worker;
+    return worker;
+  }
+
+  function dispatchNext() {
+    if (state.inFlight || state.terminating) return;
+
+    while (state.queue.length > 0) {
+      const next = state.queue.shift();
+      if (next.settled) continue;
+
+      if (next.signal?.aborted) {
+        cleanupTask(next);
+        next.settled = true;
+        next.reject(makeError("Request aborted", 499, "ABORTED"));
+        continue;
+      }
+
+      if (Date.now() >= next.deadline) {
+        cleanupTask(next);
+        next.settled = true;
+        next.reject(makeError("Search index query timed out", 504, "INDEX_QUERY_TIMEOUT"));
+        continue;
+      }
+
+      const worker = ensureWorker();
+      if (!worker) {
+        // Never fall back to synchronous main-thread SQLite execution; report unavailable so caller degrades to scan
+        cleanupTask(next);
+        next.settled = true;
+        next.resolve({ ok: false, reason: "INDEX_WORKER_UNAVAILABLE" });
+        continue;
+      }
+
+      state.inFlight = next;
+      worker.postMessage({ id: next.id, options: next.options });
+      return;
+    }
+  }
+
+  function enqueue(options, { signal, timeoutMs = 5000, maxQueue = 16 } = {}) {
+    if (signal?.aborted) {
+      return Promise.reject(makeError("Request aborted", 499, "ABORTED"));
+    }
+
+    const totalActive = state.queue.length + (state.inFlight ? 1 : 0);
+    if (totalActive >= maxQueue) {
+      return Promise.reject(
+        makeError("Search index query queue is busy; please retry shortly", 429, "INDEX_QUEUE_FULL")
+      );
+    }
+
+    const effectiveTimeoutMs = Math.max(1, Number(timeoutMs) || 5000);
+    const deadline = Date.now() + effectiveTimeoutMs;
+
+    return new Promise((resolve, reject) => {
+      const task = {
+        id: state.nextId++,
+        options,
+        deadline,
+        resolve,
+        reject,
+        signal,
+        onAbort: undefined,
+        timer: null,
+        settled: false,
+      };
+
+      // Absolute deadline timer starts at ENQUEUE time so queued tasks cannot exceed timeoutMs total wait+exec
+      task.timer = setTimeout(() => {
+        if (task.settled) return;
+        task.settled = true;
+        cleanupTask(task);
+
+        const qIdx = state.queue.indexOf(task);
+        if (qIdx !== -1) {
+          state.queue.splice(qIdx, 1);
+          reject(makeError("Search index query timed out", 504, "INDEX_QUERY_TIMEOUT"));
+          return;
+        }
+
+        if (state.inFlight === task) {
+          state.inFlight = null;
+          reject(makeError("Search index query timed out", 504, "INDEX_QUERY_TIMEOUT"));
+          void killCurrentWorker(true);
+        }
+      }, effectiveTimeoutMs);
+      task.timer.unref?.();
+
+      const onAbort = () => {
+        if (task.settled) return;
+        task.settled = true;
+        cleanupTask(task);
+
+        const qIdx = state.queue.indexOf(task);
+        if (qIdx !== -1) {
+          state.queue.splice(qIdx, 1);
+          reject(makeError("Request aborted", 499, "ABORTED"));
+          return;
+        }
+
+        if (state.inFlight === task) {
+          state.inFlight = null;
+          reject(makeError("Request aborted", 499, "ABORTED"));
+          void killCurrentWorker(true);
+        }
+      };
+
+      if (signal) {
+        task.onAbort = onAbort;
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      state.queue.push(task);
+      dispatchNext();
+    });
+  }
+
+  async function shutdown() {
+    while (state.queue.length > 0) {
+      const task = state.queue.shift();
+      if (!task.settled) {
+        task.settled = true;
+        cleanupTask(task);
+        task.reject(makeError("Search index worker pool shut down", 503, "INDEX_WORKER_UNAVAILABLE"));
+      }
+    }
+    if (state.inFlight) {
+      const active = state.inFlight;
+      state.inFlight = null;
+      if (!active.settled) {
+        active.settled = true;
+        cleanupTask(active);
+        active.reject(makeError("Search index worker pool shut down", 503, "INDEX_WORKER_UNAVAILABLE"));
+      }
+    }
+    await killCurrentWorker(false);
+  }
+
+  function getStats() {
+    return {
+      liveWorkers: state.liveWorkerSet.size,
+      maxConcurrentWorkers: state.maxConcurrentWorkers,
+      spawnCount: state.spawnCount,
+      queued: state.queue.length,
+      hasInFlight: Boolean(state.inFlight),
+      isTerminating: Boolean(state.terminating),
+    };
+  }
+
+  return {
+    enqueue,
+    shutdown,
+    getStats,
+  };
 }

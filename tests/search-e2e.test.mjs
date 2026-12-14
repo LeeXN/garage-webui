@@ -30,6 +30,7 @@ async function startLocalGarageServers({ bucket, bucketId, objects, accessKeyId,
   const sorted = [...objects].sort((a, b) => compareUtf8KeysCore(a.Key, b.Key));
   let currentResolvedBucketId = bucketId;
   let extraReadableBuckets = [];
+  let targetPermissions = { read: true, write: false, owner: false };
 
   const adminServer = http.createServer((req, res) => {
     if (req.headers.authorization !== `Bearer ${adminToken}`) {
@@ -48,7 +49,7 @@ async function startLocalGarageServers({ bucket, bucketId, objects, accessKeyId,
               id: currentResolvedBucketId,
               globalAliases: [bucket],
               localAliases: [],
-              permissions: { read: true, write: false, owner: false },
+              permissions: targetPermissions,
             },
             ...extraReadableBuckets,
           ],
@@ -127,6 +128,9 @@ async function startLocalGarageServers({ bucket, bucketId, objects, accessKeyId,
     },
     setExtraReadableBuckets: (list) => {
       extraReadableBuckets = list;
+    },
+    setTargetPermissions: (perms) => {
+      targetPermissions = perms;
     },
     close: async () => {
       await Promise.all([
@@ -244,10 +248,24 @@ test("Standalone index-worker enforces P0 single-bucket key, rejects endpoint ov
       /dedicated single-bucket read-only key/
     );
 
+    // 4b. Security hardening: worker key with write/owner permissions -> refused (must be strictly read-only)
+    servers.setExtraReadableBuckets([]);
+    servers.setTargetPermissions({ read: true, write: true, owner: false });
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [workerPath, "--once"], { env: baseEnv }),
+      /strictly read-only/
+    );
+    servers.setTargetPermissions({ read: true, write: false, owner: true });
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [workerPath, "--once"], { env: baseEnv }),
+      /strictly read-only/
+    );
+    servers.setTargetPermissions({ read: true, write: false, owner: false });
+
     const scope = { clusterId: "e2e-cluster", bucketId };
     assert.equal(readBucketManifest(scope, indexDir), null, "No index may be published after security rejections");
 
-    // 5. Valid dedicated single-bucket key -> builds and publishes generation-000001
+    // 5. Valid dedicated single-bucket read-only key -> builds and publishes generation-000001
     servers.setExtraReadableBuckets([]);
     const { stdout, stderr } = await execFileAsync(process.execPath, [workerPath, "--once"], {
       env: baseEnv,

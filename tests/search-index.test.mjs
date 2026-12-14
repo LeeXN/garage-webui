@@ -3,11 +3,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Worker } from "node:worker_threads";
 import {
   buildBucketIndexGeneration,
   cleanupOldGenerations,
   compareUtf8KeysCore,
   computePrefixUpperBound,
+  createQueryWorkerPool,
   escapeFts5LiteralPhrase,
   extractFilenameCore,
   foldNameCore,
@@ -399,5 +401,130 @@ test("Scale benchmark: 100,000 objects across 5,000 virtual directories builds q
     assert.ok(q2Ms < 500, `Expected low-selectivity query < 500ms, got ${q2Ms}ms`);
   } finally {
     fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("Worker Thread pool lifecycle: error->exit(1) isolation, unexpected exit(0), enqueue deadline, and 100 rapid cancels", async () => {
+  // Custom test worker supporting deterministic behaviors: ok, throw (error->exit(1)), exit0, hang
+  const testWorkerScript = `
+    const { parentPort } = require("node:worker_threads");
+    parentPort.on("message", (msg) => {
+      const { id, options } = msg || {};
+      const action = options && options.action;
+      if (action === "throw") {
+        // Trigger uncaught exception asynchronously so Node emits 'error' then 'exit(1)'
+        setImmediate(() => { throw new Error("Simulated uncaught worker crash"); });
+        return;
+      }
+      if (action === "exit0") {
+        process.exit(0);
+      }
+      if (action === "hang") {
+        // Never reply (simulates hung SQLite query)
+        return;
+      }
+      if (action === "delay") {
+        setTimeout(() => {
+          parentPort.postMessage({ id, result: { ok: true, items: [], complete: true, generation: "g1", nextLastId: null, scannedObjects: 0 } });
+        }, options.delayMs || 30);
+        return;
+      }
+      parentPort.postMessage({
+        id,
+        result: {
+          ok: true,
+          generation: "g1",
+          items: [{ Key: "ok/" + (options.tag || id), Size: 1, LastModified: null, ETag: null }],
+          complete: true,
+          nextLastId: null,
+          scannedObjects: 1,
+        },
+      });
+    });
+  `;
+
+  const pool = createQueryWorkerPool({
+    resolveCorePath: () => __dummyCorePath(),
+    createWorker: () => new Worker(testWorkerScript, { eval: true }),
+  });
+
+  function __dummyCorePath() {
+    return path.resolve(process.cwd(), "src/lib/search-index-core.mjs");
+  }
+
+  try {
+    // 1. P1 #1a: Uncaught worker exception (error -> exit(1)) fails Task 1 cleanly WITHOUT failing queued Task 2!
+    const pThrow = pool.enqueue({ action: "throw" }, { timeoutMs: 2000 });
+    const pAfterThrow = pool.enqueue({ action: "ok", tag: "after-throw" }, { timeoutMs: 2000 });
+
+    const [rThrow, rAfterThrow] = await Promise.all([pThrow, pAfterThrow]);
+    assert.equal(rThrow.ok, false);
+    assert.equal(rThrow.reason, "INDEX_WORKER_UNAVAILABLE");
+    assert.equal(rAfterThrow.ok, true, "Queued task after error->exit(1) MUST succeed on respawned worker");
+    assert.equal(rAfterThrow.items[0].Key, "ok/after-throw");
+
+    // 2. P1 #1b: Unexpected exit(0) settles in-flight task immediately (no hang until timeout) and runs next task!
+    const tExitStart = Date.now();
+    const pExit0 = pool.enqueue({ action: "exit0" }, { timeoutMs: 5000 });
+    const pAfterExit0 = pool.enqueue({ action: "ok", tag: "after-exit0" }, { timeoutMs: 2000 });
+    const [rExit0, rAfterExit0] = await Promise.all([pExit0, pAfterExit0]);
+    const exitElapsed = Date.now() - tExitStart;
+    assert.equal(rExit0.ok, false);
+    assert.equal(rExit0.reason, "INDEX_WORKER_UNAVAILABLE");
+    assert.ok(exitElapsed < 2000, `Unexpected exit(0) must fail immediately, took ${exitElapsed}ms`);
+    assert.equal(rAfterExit0.ok, true);
+    assert.equal(rAfterExit0.items[0].Key, "ok/after-exit0");
+
+    // 3. P1 #2a: Absolute enqueue-time deadline + serialized worker.terminate() on hung worker!
+    // Enqueue 4 tasks against a hung worker with timeoutMs=180; ALL 4 must time out near ~180ms (not 4*180=720ms)
+    const tHangStart = Date.now();
+    const hungTasks = [0, 1, 2, 3].map(() =>
+      pool.enqueue({ action: "hang" }, { timeoutMs: 180, maxQueue: 16 }).catch((e) => e)
+    );
+    const hungResults = await Promise.all(hungTasks);
+    const hangElapsed = Date.now() - tHangStart;
+    for (const err of hungResults) {
+      assert.ok(err instanceof Error);
+      assert.equal(err.code, "INDEX_QUERY_TIMEOUT");
+    }
+    assert.ok(
+      hangElapsed < 550,
+      `Enqueue-time deadline must prevent N*timeoutMs accumulation; elapsed=${hangElapsed}ms`
+    );
+
+    // Subsequent task succeeds on cleanly respawned worker after serialized terminate
+    const rPostHang = await pool.enqueue({ action: "ok", tag: "post-hang" }, { timeoutMs: 2000 });
+    assert.equal(rPostHang.ok, true);
+    assert.equal(rPostHang.items[0].Key, "ok/post-hang");
+
+    // 4. P1 #2b: 100 rapid cancellations against slow tasks must NEVER allow concurrent workers > 1
+    for (let i = 0; i < 100; i++) {
+      const ac = new AbortController();
+      const p = pool
+        .enqueue({ action: "hang" }, { signal: ac.signal, timeoutMs: 2000, maxQueue: 16 })
+        .catch((e) => e);
+      // Mix immediate sync abort and microtask/timer aborts
+      if (i % 3 === 0) {
+        ac.abort();
+      } else {
+        setTimeout(() => ac.abort(), 1);
+      }
+      const err = await p;
+      assert.equal(err.code, "ABORTED");
+    }
+
+    const rPostCancel = await pool.enqueue({ action: "ok", tag: "post-100-cancels" }, { timeoutMs: 2000 });
+    assert.equal(rPostCancel.ok, true);
+    assert.equal(rPostCancel.items[0].Key, "ok/post-100-cancels");
+
+    const stats = pool.getStats();
+    assert.ok(
+      stats.maxConcurrentWorkers <= 1,
+      `Expected maxConcurrentWorkers <= 1 after 100 cancels + crashes + timeouts, got ${stats.maxConcurrentWorkers}`
+    );
+    assert.ok(stats.liveWorkers <= 1, `Expected liveWorkers <= 1, got ${stats.liveWorkers}`);
+  } finally {
+    await pool.shutdown();
+    assert.equal(pool.getStats().liveWorkers, 0, "All workers must be terminated after shutdown");
   }
 });

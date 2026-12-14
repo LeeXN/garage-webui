@@ -161,6 +161,16 @@ async function verifyWorkerBucketIdentity({ adminBaseUrl, adminToken, bucketCfg,
       `[${stage}] Worker key ${bucketCfg.accessKeyId} does not have read permission on bucket ${bucketCfg.bucketId}`
     );
   }
+  if (
+    resolved.permissions.write ||
+    resolved.permissions.owner ||
+    resolved.anyWriteOrOwner ||
+    resolved.createBucketPermission
+  ) {
+    throw new Error(
+      `[${stage}] Worker key ${bucketCfg.accessKeyId} has write/owner/createBucket permissions. Index worker keys must be strictly read-only.`
+    );
+  }
   const otherReadable = (resolved.readableBucketIds || []).filter((id) => id !== bucketCfg.bucketId);
   if (otherReadable.length > 0) {
     throw new Error(
