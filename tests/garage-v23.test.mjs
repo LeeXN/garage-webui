@@ -5,6 +5,7 @@ import {
   corsRulesEqual,
   describeLifecycleFilter,
   detectGarageAdminCapabilities,
+  executeVerifiedLifecycleSave,
   isAllObjectsLifecycleFilter,
   isEnabledExpirationLifecycleRule,
   isGarageV21OrV22,
@@ -238,6 +239,100 @@ test("P1-1b: validateLifecycleSnapshotBeforeConfirm blocks stale confirmation fr
     baselineRules: baseline,
   });
   assert.equal(mismatchRes.ok, false);
+});
+
+test("P1-1c: executeVerifiedLifecycleSave cancels cleanly during async verification without ever calling UpdateBucket, and guards all write paths", async () => {
+  const bucketId = "a".repeat(64);
+  const ruleA = normalizeLifecycleRuleInput({ id: "rule-a", enabled: true, prefix: "a/", expirationDays: 1 });
+  const ruleBDisabled = normalizeLifecycleRuleInput({ id: "rule-b", enabled: false, prefix: "b/", expirationDays: 30 });
+  const ruleBEnabled = { ...ruleBDisabled, Status: "Enabled" };
+
+  const makeBucket = (lifecycleRules) => ({
+    id: bucketId,
+    globalAliases: ["backups"],
+    localAliases: [],
+    websiteAccess: false,
+    quotas: { maxSize: null, maxObjects: null },
+    keys: [],
+    lifecycleRules,
+  });
+
+  // 1. User clicks Cancel / closes dialog WHILE GetBucketInfo is still in flight -> MUST NOT call UpdateBucket!
+  let updateCalls = 0;
+  const ac1 = new AbortController();
+  const p1 = executeVerifiedLifecycleSave({
+    bucketId,
+    baselineRules: [ruleA, ruleBDisabled],
+    nextRules: [ruleA, ruleBEnabled],
+    signal: ac1.signal,
+    fetchLatestBucket: (_id, signal) =>
+      new Promise((resolve, reject) => {
+        signal?.addEventListener("abort", () => {
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+        setTimeout(() => resolve(makeBucket([ruleA, ruleBDisabled])), 500);
+      }),
+    updateBucketLifecycle: async () => {
+      updateCalls += 1;
+      return makeBucket([ruleA, ruleBEnabled]);
+    },
+  });
+  ac1.abort();
+  const res1 = await p1;
+  assert.equal(res1.status, "cancelled");
+  assert.equal(updateCalls, 0, "UpdateBucket MUST NOT be called when cancelled during verification");
+
+  // 2. Abort fires right as fetchLatestBucket resolves (before UpdateBucket dispatch) -> MUST NOT call UpdateBucket!
+  const ac2 = new AbortController();
+  const res2 = await executeVerifiedLifecycleSave({
+    bucketId,
+    baselineRules: [ruleA, ruleBDisabled],
+    nextRules: [ruleA, ruleBEnabled],
+    signal: ac2.signal,
+    fetchLatestBucket: async () => {
+      ac2.abort();
+      return makeBucket([ruleA, ruleBDisabled]);
+    },
+    updateBucketLifecycle: async () => {
+      updateCalls += 1;
+      return makeBucket([ruleA, ruleBEnabled]);
+    },
+  });
+  assert.equal(res2.status, "cancelled");
+  assert.equal(updateCalls, 0, "UpdateBucket MUST NOT be called if aborted after fetch resolves");
+
+  // 3. Stale snapshot detected on a normal Delete/Disable path (unified saveRules) -> MUST NOT call UpdateBucket!
+  const res3 = await executeVerifiedLifecycleSave({
+    bucketId,
+    baselineRules: [ruleA, ruleBDisabled],
+    nextRules: [ruleA], // user tried deleting ruleB
+    fetchLatestBucket: async () => makeBucket([{ ...ruleA, Status: "Disabled" }, ruleBDisabled]),
+    updateBucketLifecycle: async () => {
+      updateCalls += 1;
+      return makeBucket([ruleA]);
+    },
+  });
+  assert.equal(res3.status, "stale");
+  assert.equal(updateCalls, 0, "Stale delete/disable MUST NOT overwrite concurrent admin change");
+
+  // 4. Matching snapshot without cancellation -> calls UpdateBucket once with verified physical bucketId
+  let writtenBucketId = null;
+  const res4 = await executeVerifiedLifecycleSave({
+    bucketId,
+    baselineRules: [ruleA, ruleBDisabled],
+    nextRules: [ruleA, ruleBEnabled],
+    fetchLatestBucket: async () => makeBucket([ruleA, ruleBDisabled]),
+    updateBucketLifecycle: async (id, rulesToSave) => {
+      updateCalls += 1;
+      writtenBucketId = id;
+      return makeBucket(rulesToSave);
+    },
+  });
+  assert.equal(res4.status, "ok");
+  assert.equal(updateCalls, 1);
+  assert.equal(writtenBucketId, bucketId);
 });
 
 test("P1-2: mergeS3WebUploadCorsRules replaces ONLY ID=webui-upload and NEVER deletes unnamed third-party rules", () => {

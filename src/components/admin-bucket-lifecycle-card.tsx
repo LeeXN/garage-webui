@@ -1,6 +1,6 @@
 "use client"
 
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { useQueryClient } from "@tanstack/react-query"
 import { toast } from "sonner"
 import { AlertTriangle, Clock, Plus, Trash2 } from "lucide-react"
@@ -8,11 +8,10 @@ import { garageFetch } from "@/lib/api-client"
 import { useUpdateBucket, type BucketInfo, type LifecycleRule } from "@/hooks/use-garage"
 import {
   describeLifecycleFilter,
+  executeVerifiedLifecycleSave,
   isAllObjectsLifecycleFilter,
   isEnabledExpirationLifecycleRule,
-  lifecycleRulesEqual,
   normalizeLifecycleRuleInput,
-  validateLifecycleSnapshotBeforeConfirm,
 } from "@/lib/garage-v23"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -51,7 +50,16 @@ export function AdminBucketLifecycleCard({
   const queryClient = useQueryClient()
   const updateBucket = useUpdateBucket()
   const [isAddOpen, setIsAddOpen] = useState(false)
-  const [isVerifyingConfirm, setIsVerifyingConfirm] = useState(false)
+  const [isVerifying, setIsVerifying] = useState(false)
+  const [isSubmitting, setIsSubmitting] = useState(false)
+  const verifyAbortRef = useRef<AbortController | null>(null)
+  const submittingRef = useRef(false)
+
+  useEffect(() => {
+    return () => {
+      verifyAbortRef.current?.abort()
+    }
+  }, [])
 
   // Add Rule dialog state — default to DISABLED to prevent accidental whole-bucket deletion
   const [ruleId, setRuleId] = useState("")
@@ -81,24 +89,80 @@ export function AdminBucketLifecycleCard({
     setAbortMpuDays("")
   }
 
-  const saveRules = async (nextRules: LifecycleRule[], message: string): Promise<boolean> => {
+  const isWriteInFlight = isSubmitting || updateBucket.isPending
+  const isBusy = isVerifying || isWriteInFlight
+
+  const abortActiveVerification = () => {
+    if (verifyAbortRef.current) {
+      verifyAbortRef.current.abort()
+      verifyAbortRef.current = null
+    }
+  }
+
+  const saveRules = async (
+    targetBucketId: string,
+    baselineRules: LifecycleRule[],
+    nextRules: LifecycleRule[],
+    message: string
+  ): Promise<boolean> => {
+    abortActiveVerification()
+    const controller = new AbortController()
+    verifyAbortRef.current = controller
+    setIsVerifying(true)
     try {
-      const updated = await updateBucket.mutateAsync({
-        id: bucket.id,
-        lifecycleRules: nextRules,
+      const outcome = await executeVerifiedLifecycleSave({
+        bucketId: targetBucketId,
+        baselineRules,
+        nextRules,
+        signal: controller.signal,
+        fetchLatestBucket: (id, signal) =>
+          garageFetch<BucketInfo>(`/v2/GetBucketInfo?id=${encodeURIComponent(id)}`, { signal }),
+        updateBucketLifecycle: async (id, rulesToSave) => {
+          submittingRef.current = true
+          setIsSubmitting(true)
+          setIsVerifying(false)
+          return updateBucket.mutateAsync({
+            id,
+            lifecycleRules: rulesToSave,
+          })
+        },
       })
-      if (!lifecycleRulesEqual(updated?.lifecycleRules, nextRules)) {
-        toast.error(
-          "Garage did not apply the requested Lifecycle rule changes (verify Garage v2.3.0+ support and refresh)."
-        )
+
+      if (outcome.status === "cancelled") {
         return false
       }
+      if (outcome.status === "stale") {
+        if (outcome.latestBucket && outcome.latestBucket.id === targetBucketId) {
+          queryClient.setQueriesData<BucketInfo>(
+            { queryKey: ["bucket"] },
+            (prev) => (prev && prev.id === outcome.latestBucket!.id ? outcome.latestBucket! : prev)
+          )
+        }
+        await queryClient.invalidateQueries({ queryKey: ["bucket"] })
+        toast.error(outcome.reason)
+        return false
+      }
+      if (outcome.status === "unapplied") {
+        toast.error(outcome.reason)
+        return false
+      }
+
       toast.success(message)
       return true
     } catch (error: unknown) {
+      if (controller.signal.aborted) {
+        return false
+      }
       const msg = error instanceof Error ? error.message : "Failed to update lifecycle rules"
       toast.error(msg)
       return false
+    } finally {
+      if (verifyAbortRef.current === controller) {
+        verifyAbortRef.current = null
+      }
+      submittingRef.current = false
+      setIsSubmitting(false)
+      setIsVerifying(false)
     }
   }
 
@@ -124,12 +188,12 @@ export function AdminBucketLifecycleCard({
       return
     }
 
-    await saveRules(nextRules, `Lifecycle rule ${nextEnabled ? "enabled" : "disabled"}`)
+    await saveRules(bucket.id, rules, nextRules, `Lifecycle rule ${nextEnabled ? "enabled" : "disabled"}`)
   }
 
   const handleDeleteRule = async (index: number) => {
     const nextRules = rules.filter((_, i) => i !== index)
-    await saveRules(nextRules, "Lifecycle rule deleted")
+    await saveRules(bucket.id, rules, nextRules, "Lifecycle rule deleted")
   }
 
   const handleAddRule = async () => {
@@ -159,7 +223,7 @@ export function AdminBucketLifecycleCard({
         return
       }
 
-      const ok = await saveRules(nextRules, "Lifecycle rule added (disabled)")
+      const ok = await saveRules(bucket.id, rules, nextRules, "Lifecycle rule added (disabled)")
       if (!ok) return
       setIsAddOpen(false)
       resetAddForm()
@@ -169,49 +233,26 @@ export function AdminBucketLifecycleCard({
     }
   }
 
+  const handleCloseConfirmDialog = () => {
+    // Never allow closing once UpdateBucket is in flight; abort cleanly if still in pre-write verification
+    if (submittingRef.current || isWriteInFlight) return
+    abortActiveVerification()
+    setPendingConfirm(null)
+    setConfirmChecked(false)
+  }
+
   const handleConfirmDangerousEnable = async () => {
-    if (!pendingConfirm || !confirmChecked) return
+    if (!pendingConfirm || !confirmChecked || isBusy) return
     const { bucketId, baselineRules, nextRules, successMessage, closeAddDialogOnSuccess } =
       pendingConfirm
 
-    setIsVerifyingConfirm(true)
-    try {
-      // Re-fetch latest server-side bucket configuration right before applying full-array
-      // lifecycle update so an open dialog cannot re-enable a rule disabled by another admin.
-      const latestBucket = await garageFetch<BucketInfo>(
-        `/v2/GetBucketInfo?id=${encodeURIComponent(bucketId)}`
-      )
-      const check = validateLifecycleSnapshotBeforeConfirm({
-        expectedBucketId: bucketId,
-        latestBucket,
-        baselineRules,
-      })
-      if (!check.ok) {
-        if (latestBucket && latestBucket.id === bucketId) {
-          queryClient.setQueriesData<BucketInfo>(
-            { queryKey: ["bucket"] },
-            (prev) => (prev && prev.id === latestBucket.id ? latestBucket : prev)
-          )
-        }
-        await queryClient.invalidateQueries({ queryKey: ["bucket"] })
-        setPendingConfirm(null)
-        setConfirmChecked(false)
-        toast.error(check.reason)
-        return
-      }
-    } catch (error: unknown) {
-      const msg =
-        error instanceof Error
-          ? error.message
-          : "Failed to verify current lifecycle rules before saving"
-      toast.error(msg)
+    const ok = await saveRules(bucketId, baselineRules, nextRules, successMessage)
+    if (!ok) {
+      // If stale or cancelled, close the stale confirmation dialog cleanly
+      setPendingConfirm(null)
+      setConfirmChecked(false)
       return
-    } finally {
-      setIsVerifyingConfirm(false)
     }
-
-    const ok = await saveRules(nextRules, successMessage)
-    if (!ok) return
     setPendingConfirm(null)
     setConfirmChecked(false)
     if (closeAddDialogOnSuccess) {
@@ -243,7 +284,7 @@ export function AdminBucketLifecycleCard({
           </CardDescription>
         </div>
         {supported && (
-          <Button size="sm" variant="outline" onClick={() => setIsAddOpen(true)} disabled={updateBucket.isPending}>
+          <Button size="sm" variant="outline" onClick={() => setIsAddOpen(true)} disabled={isBusy}>
             <Plus className="w-3.5 h-3.5 mr-1" /> Add Rule
           </Button>
         )}
@@ -295,7 +336,7 @@ export function AdminBucketLifecycleCard({
                       <TableCell>
                         <Switch
                           checked={isEnabled}
-                          disabled={updateBucket.isPending}
+                          disabled={isBusy}
                           onCheckedChange={(checked) => handleToggleRule(idx, checked)}
                         />
                       </TableCell>
@@ -304,7 +345,7 @@ export function AdminBucketLifecycleCard({
                           variant="ghost"
                           size="icon"
                           className="h-7 w-7 text-destructive hover:text-destructive"
-                          disabled={updateBucket.isPending}
+                          disabled={isBusy}
                           onClick={() => handleDeleteRule(idx)}
                           title="Delete lifecycle rule"
                         >
@@ -414,9 +455,9 @@ export function AdminBucketLifecycleCard({
               </div>
             </div>
             <DialogFooter>
-              <Button variant="outline" onClick={() => setIsAddOpen(false)}>Cancel</Button>
-              <Button onClick={handleAddRule} disabled={updateBucket.isPending}>
-                {enabled ? "Review & Add Rule" : "Add Disabled Rule"}
+              <Button variant="outline" onClick={() => setIsAddOpen(false)} disabled={isBusy}>Cancel</Button>
+              <Button onClick={handleAddRule} disabled={isBusy}>
+                {isBusy ? "Saving..." : enabled ? "Review & Add Rule" : "Add Disabled Rule"}
               </Button>
             </DialogFooter>
           </DialogContent>
@@ -426,12 +467,19 @@ export function AdminBucketLifecycleCard({
           open={!!pendingConfirm}
           onOpenChange={(open) => {
             if (!open) {
-              setPendingConfirm(null)
-              setConfirmChecked(false)
+              handleCloseConfirmDialog()
             }
           }}
         >
-          <DialogContent className="sm:max-w-[480px]">
+          <DialogContent
+            className="sm:max-w-[480px]"
+            onEscapeKeyDown={(e) => {
+              if (submittingRef.current || isWriteInFlight) e.preventDefault()
+            }}
+            onPointerDownOutside={(e) => {
+              if (submittingRef.current || isWriteInFlight) e.preventDefault()
+            }}
+          >
             <DialogHeader>
               <DialogTitle className="flex items-center gap-2 text-destructive">
                 <AlertTriangle className="w-5 h-5" /> Enable Object Expiration
@@ -491,21 +539,19 @@ export function AdminBucketLifecycleCard({
             <DialogFooter>
               <Button
                 variant="outline"
-                onClick={() => {
-                  setPendingConfirm(null)
-                  setConfirmChecked(false)
-                }}
+                disabled={isWriteInFlight}
+                onClick={handleCloseConfirmDialog}
               >
                 Cancel
               </Button>
               <Button
                 variant="destructive"
-                disabled={!confirmChecked || updateBucket.isPending || isVerifyingConfirm}
+                disabled={!confirmChecked || isBusy}
                 onClick={handleConfirmDangerousEnable}
               >
-                {isVerifyingConfirm
+                {isVerifying
                   ? "Verifying latest rules..."
-                  : updateBucket.isPending
+                  : isWriteInFlight
                     ? "Enabling..."
                     : "Enable Lifecycle Rule"}
               </Button>

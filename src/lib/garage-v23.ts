@@ -408,10 +408,75 @@ export function validateLifecycleSnapshotBeforeConfirm(params: {
     return {
       ok: false,
       reason:
-        "Lifecycle rules were modified by another session while this dialog was open. Latest rules have been reloaded — please review and confirm again.",
+        "Lifecycle rules were modified by another session before saving. Latest rules have been reloaded — please review and try again.",
     };
   }
   return { ok: true };
+}
+
+export type VerifiedLifecycleSaveOutcome =
+  | { status: "ok"; updated: BucketInfo }
+  | { status: "cancelled" }
+  | { status: "stale"; reason: string; latestBucket?: BucketInfo }
+  | { status: "unapplied"; reason: string; updated?: BucketInfo };
+
+/**
+ * Shared verified Lifecycle write pipeline used by ALL lifecycle mutations (enable, disable,
+ * add, delete). Re-fetches latest bucket rules before writing, aborts cleanly without sending
+ * UpdateBucket if cancelled during verification, verifies physical bucketId & baseline snapshot,
+ * and deep-checks the returned rules.
+ */
+export async function executeVerifiedLifecycleSave(params: {
+  bucketId: string;
+  baselineRules: LifecycleRule[];
+  nextRules: LifecycleRule[];
+  signal?: AbortSignal;
+  fetchLatestBucket: (bucketId: string, signal?: AbortSignal) => Promise<BucketInfo>;
+  updateBucketLifecycle: (bucketId: string, rules: LifecycleRule[]) => Promise<BucketInfo>;
+}): Promise<VerifiedLifecycleSaveOutcome> {
+  if (params.signal?.aborted) {
+    return { status: "cancelled" };
+  }
+
+  let latestBucket: BucketInfo;
+  try {
+    latestBucket = await params.fetchLatestBucket(params.bucketId, params.signal);
+  } catch (err: unknown) {
+    const e = err as { name?: string };
+    if (params.signal?.aborted || e?.name === "AbortError") {
+      return { status: "cancelled" };
+    }
+    throw err;
+  }
+
+  if (params.signal?.aborted) {
+    return { status: "cancelled" };
+  }
+
+  const check = validateLifecycleSnapshotBeforeConfirm({
+    expectedBucketId: params.bucketId,
+    latestBucket,
+    baselineRules: params.baselineRules,
+  });
+  if (!check.ok) {
+    return { status: "stale", reason: check.reason, latestBucket };
+  }
+
+  if (params.signal?.aborted) {
+    return { status: "cancelled" };
+  }
+
+  const updated = await params.updateBucketLifecycle(params.bucketId, params.nextRules);
+  if (!lifecycleRulesEqual(updated?.lifecycleRules, params.nextRules)) {
+    return {
+      status: "unapplied",
+      reason:
+        "Garage did not apply the requested Lifecycle rule changes (verify Garage v2.3.0+ support and refresh).",
+      updated,
+    };
+  }
+
+  return { status: "ok", updated };
 }
 
 // --- Normalized Deep-Equality Verification Helpers (P1-4) ---
