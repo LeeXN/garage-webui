@@ -25,6 +25,8 @@ import {
   objectTagsEqual,
   partitionAnonymousOperations,
   verifyWebsiteDisableResult,
+  verifyWebsiteUpdateResult,
+  willTriggerBeta1NullErrorDocumentQuirk,
 } from "../src/lib/garage-v30.ts";
 import { websiteRoutingRulesEqual } from "../src/lib/garage-v23.ts";
 
@@ -181,6 +183,128 @@ test("P1-2: buildDisableWebsitePayload & verifyWebsiteDisableResult guard agains
   );
 });
 
+test("Round-2 P1: Unified verifyWebsiteUpdateResult & willTriggerBeta1NullErrorDocumentQuirk cover ALL 4 Website write paths", () => {
+  const beforeNoError = normalizeBucketWebsite({
+    websiteAccess: {
+      enabled: true,
+      indexDocument: "index.html",
+      errorDocument: null,
+      routingRules: [],
+    },
+  });
+  const beforeDisabledNoError = normalizeBucketWebsite({
+    websiteAccess: {
+      enabled: false,
+      indexDocument: "index.html",
+      errorDocument: null,
+      routingRules: [],
+    },
+  });
+
+  // Proactive quirk detection
+  assert.equal(willTriggerBeta1NullErrorDocumentQuirk(beforeNoError, null, true), true);
+  assert.equal(willTriggerBeta1NullErrorDocumentQuirk(beforeNoError, "404.html", true), false);
+  assert.equal(willTriggerBeta1NullErrorDocumentQuirk(beforeNoError, null, false), false);
+
+  // Path 1: Enable Website when preserved indexDocument exists and errorDocument is null -> detects beta1 quirk!
+  const afterEnableQuirk = normalizeBucketWebsite({
+    websiteAccess: {
+      enabled: true,
+      indexDocument: "index.html",
+      errorDocument: "index.html",
+      routingRules: [],
+    },
+  });
+  assert.equal(
+    verifyWebsiteUpdateResult({
+      actionLabel: "Website access enabled",
+      successMessage: "Website access enabled",
+      before: beforeDisabledNoError,
+      expected: { enabled: true, indexDocument: "index.html", errorDocument: null },
+      after: afterEnableQuirk,
+      preservesConfigOnDisable: true,
+      routingRulesEqual: websiteRoutingRulesEqual,
+    }).status,
+    "beta1_error_doc_quirk"
+  );
+
+  // Path 2: Save Documents simultaneously renaming indexDocument (index.html -> home.html) AND clearing errorDocument ->
+  // Upstream beta1 bucket.rs:352 falls back to OLD indexDocument ("index.html"), NOT new "home.html"!
+  const afterRenameAndClear = normalizeBucketWebsite({
+    websiteAccess: {
+      enabled: true,
+      indexDocument: "home.html",
+      errorDocument: "index.html", // old indexDocument!
+      routingRules: [],
+    },
+  });
+  const docRes = verifyWebsiteUpdateResult({
+    actionLabel: "Website documents saved",
+    successMessage: "Website documents saved",
+    before: beforeNoError,
+    expected: { enabled: true, indexDocument: "home.html", errorDocument: null },
+    after: afterRenameAndClear,
+    preservesConfigOnDisable: true,
+    routingRulesEqual: websiteRoutingRulesEqual,
+  });
+  assert.equal(docRes.status, "beta1_error_doc_quirk");
+  assert.match(docRes.message, /index\.html/);
+
+  // Path 3: Add Routing Rule when errorDocument is null -> beta1 silently sets errorDocument=index.html -> MUST NOT report ok!
+  const newRule = {
+    Condition: { KeyPrefixEquals: "old/" },
+    Redirect: { ReplaceKeyPrefixWith: "new/", HttpRedirectCode: 301 },
+  };
+  const afterRoutingQuirk = normalizeBucketWebsite({
+    websiteAccess: {
+      enabled: true,
+      indexDocument: "index.html",
+      errorDocument: "index.html",
+      routingRules: [newRule],
+    },
+  });
+  const routingRes = verifyWebsiteUpdateResult({
+    actionLabel: "Website routing rule added",
+    successMessage: "Website routing rule added",
+    before: beforeNoError,
+    expected: { enabled: true, indexDocument: "index.html", errorDocument: null, routingRules: [newRule] },
+    after: afterRoutingQuirk,
+    preservesConfigOnDisable: true,
+    routingRulesEqual: websiteRoutingRulesEqual,
+  });
+  assert.equal(routingRes.status, "beta1_error_doc_quirk");
+
+  // Path 4: Add Routing Rule when errorDocument is explicitly set ("404.html") -> preserved -> ok!
+  const beforeWith404 = normalizeBucketWebsite({
+    websiteAccess: {
+      enabled: true,
+      indexDocument: "index.html",
+      errorDocument: "404.html",
+      routingRules: [],
+    },
+  });
+  const afterRoutingOk = normalizeBucketWebsite({
+    websiteAccess: {
+      enabled: true,
+      indexDocument: "index.html",
+      errorDocument: "404.html",
+      routingRules: [newRule],
+    },
+  });
+  assert.equal(
+    verifyWebsiteUpdateResult({
+      actionLabel: "Website routing rule added",
+      successMessage: "Website routing rule added",
+      before: beforeWith404,
+      expected: { enabled: true, indexDocument: "index.html", errorDocument: "404.html", routingRules: [newRule] },
+      after: afterRoutingOk,
+      preservesConfigOnDisable: true,
+      routingRulesEqual: websiteRoutingRulesEqual,
+    }).status,
+    "ok"
+  );
+});
+
 test("P1-1: Anonymous Access matches exact Garage v3.0.0-beta1 ctx.anon whitelist, blocks new ineffective ops, preserves CLI-configured inactive ops", () => {
   // Exact 6 anonymous-executable read endpoints in Garage v3.0.0-beta1 api_server.rs:214-315
   assert.deepEqual([...SUPPORTED_ANONYMOUS_OPERATIONS], [
@@ -218,10 +342,10 @@ test("P1-1: Anonymous Access matches exact Garage v3.0.0-beta1 ctx.anon whitelis
   assert.throws(() => normalizeAnonymousOperations(["HeadBucket"]), /cannot execute anonymously/);
   assert.throws(() => normalizeAnonymousOperations(["FakeOperation"]), /Unsupported S3 operation/);
 
-  // Pre-existing CLI-configured inactive ops (e.g. PutObject / HeadBucket) CAN be preserved or explicitly removed
+  // Pre-existing CLI-configured inactive ops (including future/unknown op names!) CAN be preserved or explicitly removed
   assert.deepEqual(
-    normalizeAnonymousOperations(["GetObject", "HeadBucket"], ["HeadBucket", "PutObject"]),
-    ["GetObject", "HeadBucket"]
+    normalizeAnonymousOperations(["GetObject", "HeadBucket", "FutureS3Op"], ["HeadBucket", "PutObject", "FutureS3Op"]),
+    ["FutureS3Op", "GetObject", "HeadBucket"]
   );
   assert.deepEqual(
     partitionAnonymousOperations(["GetObject", "HeadBucket", "PutObject"]),

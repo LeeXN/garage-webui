@@ -107,7 +107,7 @@ async function startGarageV21TestCluster() {
       errorDocument: "404.html",
       routingRules: [],
     },
-    anonymousAccess: null,
+    anonymousAccess: { allowedOperations: [] },
     tags: null,
     quotas: { maxSize: null, maxObjects: null },
     keys: [],
@@ -251,7 +251,7 @@ async function startGarageV21TestCluster() {
             : [];
           bucketAV3State = {
             ...bucketAV3State,
-            anonymousAccess: ops.length > 0 ? { allowedOperations: ops } : null,
+            anonymousAccess: { allowedOperations: ops },
           };
         }
         if (body.tags !== undefined) {

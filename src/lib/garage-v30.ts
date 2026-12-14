@@ -134,6 +134,120 @@ export function buildDisableWebsitePayload(
   return payload;
 }
 
+export type WebsiteUpdateVerificationStatus =
+  | "ok"
+  | "failed"
+  | "beta1_error_doc_quirk"
+  | "config_changed";
+
+export interface WebsiteUpdateVerification {
+  status: WebsiteUpdateVerificationStatus;
+  message: string;
+}
+
+/**
+ * Returns true when an `UpdateBucket.websiteAccess` write on Garage v3.0.0-beta1 will hit
+ * the upstream `src/api/admin/bucket.rs:352` quirk (`wa.error_document.or(old_config.index_document)`),
+ * causing an unset/cleared `errorDocument` to default to the bucket's previous `indexDocument`.
+ */
+export function willTriggerBeta1NullErrorDocumentQuirk(
+  before: NormalizedBucketWebsite,
+  desiredErrorDocument: string | null,
+  preservesConfigOnDisable: boolean
+): boolean {
+  return preservesConfigOnDisable && desiredErrorDocument === null && Boolean(before.indexDocument);
+}
+
+/**
+ * Unified full-config verification for ALL 4 `UpdateBucket.websiteAccess` write paths
+ * (Enable, Disable, Save Documents, and Add/Delete Routing Rules).
+ *
+ * Always checks the full returned website configuration (`enabled`, `indexDocument`,
+ * `errorDocument`, `routingRules`) and accurately detects Garage v3.0.0-beta1's upstream
+ * fallback to `before.indexDocument` (even when `indexDocument` itself changed in the same save).
+ */
+export function verifyWebsiteUpdateResult(params: {
+  actionLabel: string;
+  successMessage: string;
+  before: NormalizedBucketWebsite;
+  expected: {
+    enabled: boolean;
+    indexDocument?: string | null;
+    errorDocument?: string | null;
+    routingRules?: WebsiteRoutingRule[];
+  };
+  after: NormalizedBucketWebsite;
+  preservesConfigOnDisable: boolean;
+  routingRulesEqual: (a: WebsiteRoutingRule[], b: WebsiteRoutingRule[]) => boolean;
+}): WebsiteUpdateVerification {
+  const {
+    actionLabel,
+    successMessage,
+    before,
+    expected,
+    after,
+    preservesConfigOnDisable,
+    routingRulesEqual,
+  } = params;
+
+  if (after.enabled !== expected.enabled) {
+    return {
+      status: "failed",
+      message: `Garage did not ${expected.enabled ? "enable" : "disable"} website access.`,
+    };
+  }
+
+  if (
+    expected.routingRules !== undefined &&
+    !routingRulesEqual(after.routingRules, expected.routingRules)
+  ) {
+    return {
+      status: "failed",
+      message:
+        "Garage did not apply the requested Website Routing Rules (verify Garage v2.3.0+ support and refresh).",
+    };
+  }
+
+  if (
+    expected.indexDocument !== undefined &&
+    after.indexDocument !== expected.indexDocument
+  ) {
+    return {
+      status: "failed",
+      message: "Garage did not apply the requested index document change.",
+    };
+  }
+
+  if (
+    expected.errorDocument !== undefined &&
+    after.errorDocument !== expected.errorDocument
+  ) {
+    // Exact upstream Garage v3.0.0-beta1 quirk (src/api/admin/bucket.rs:352):
+    // `let error_document = wa.error_document.or(old_config.index_document.clone());`
+    if (
+      preservesConfigOnDisable &&
+      expected.errorDocument === null &&
+      before.indexDocument !== null &&
+      after.errorDocument === before.indexDocument
+    ) {
+      return {
+        status: "beta1_error_doc_quirk",
+        message: `${actionLabel}, but Garage v3.0.0-beta1 defaulted the unset Error Document to the previous Index Document ("${before.indexDocument}") due to a known upstream beta1 quirk.`,
+      };
+    }
+
+    return {
+      status: "config_changed",
+      message: `${actionLabel}, but Error Document changed to ${after.errorDocument ? `"${after.errorDocument}"` : "unset"} instead of ${expected.errorDocument ? `"${expected.errorDocument}"` : "unset"}. Please review your website configuration.`,
+    };
+  }
+
+  return {
+    status: "ok",
+    message: successMessage,
+  };
+}
+
 export type WebsiteDisableVerification =
   | { status: "not_disabled"; message: string }
   | { status: "ok"; message: string }
@@ -142,8 +256,7 @@ export type WebsiteDisableVerification =
 
 /**
  * Verifies the full returned website configuration after disabling website access.
- * Never falsely claims "configuration preserved" when Garage v3.0.0-beta1 mutated
- * `errorDocument` (for example, defaulting an unset `errorDocument` to `indexDocument`).
+ * Delegates to `verifyWebsiteUpdateResult` so all 4 website write paths share one contract.
  */
 export function verifyWebsiteDisableResult(params: {
   before: NormalizedBucketWebsite;
@@ -165,32 +278,25 @@ export function verifyWebsiteDisableResult(params: {
     };
   }
 
-  const indexPreserved = after.indexDocument === before.indexDocument;
-  const errorPreserved = after.errorDocument === before.errorDocument;
-  const rulesPreserved = routingRulesEqual(after.routingRules, before.routingRules);
+  const res = verifyWebsiteUpdateResult({
+    actionLabel: "Website access disabled",
+    successMessage: "Website access disabled (configuration preserved)",
+    before,
+    expected: {
+      enabled: false,
+      indexDocument: before.indexDocument,
+      errorDocument: before.errorDocument,
+      routingRules: before.routingRules,
+    },
+    after,
+    preservesConfigOnDisable: true,
+    routingRulesEqual,
+  });
 
-  if (indexPreserved && errorPreserved && rulesPreserved) {
-    return {
-      status: "ok",
-      message: "Website access disabled (configuration preserved)",
-    };
+  if (res.status === "ok") return { status: "ok", message: res.message };
+  if (res.status === "beta1_error_doc_quirk") {
+    return { status: "beta1_error_doc_quirk", message: res.message };
   }
-
-  // Exact upstream Garage v3.0.0-beta1 quirk: when errorDocument was null, disabling website
-  // sets errorDocument = old indexDocument (src/api/admin/bucket.rs:352).
-  if (
-    indexPreserved &&
-    rulesPreserved &&
-    before.errorDocument === null &&
-    after.errorDocument !== null &&
-    after.errorDocument === after.indexDocument
-  ) {
-    return {
-      status: "beta1_error_doc_quirk",
-      message: `Website access disabled, but Garage v3.0.0-beta1 defaulted the unset Error Document to "${after.errorDocument}" (known upstream beta1 quirk).`,
-    };
-  }
-
   return {
     status: "config_changed",
     message:
@@ -310,7 +416,9 @@ export function normalizeAnonymousOperations(
   const cleaned = ops.map((o) => String(o).trim()).filter(Boolean);
   for (const op of cleaned) {
     if (isSupportedAnonymousOperation(op)) continue;
-    if (existingSet.has(op) && ALL_ADMIN_ACCEPTED_S3_OPERATIONS.has(op)) continue;
+    // Preserve any pre-existing operation already stored on the server verbatim
+    // (even if not in our known v3.0.0-beta1 list, e.g. future Garage releases or CLI config).
+    if (existingSet.has(op)) continue;
     if (ALL_ADMIN_ACCEPTED_S3_OPERATIONS.has(op)) {
       throw new Error(
         `Operation "${op}" cannot execute anonymously in Garage v3.0.0-beta1 (requires S3 authentication).`

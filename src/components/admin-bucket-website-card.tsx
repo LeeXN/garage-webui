@@ -6,6 +6,7 @@ import { AlertTriangle, Copy, Globe, Plus, Save, Trash2 } from "lucide-react"
 import {
   useUpdateBucket,
   type BucketInfo,
+  type BucketWebsiteAccess,
   type WebsiteRoutingRule,
 } from "@/hooks/use-garage"
 import {
@@ -16,6 +17,8 @@ import {
   buildDisableWebsitePayload,
   normalizeBucketWebsite,
   verifyWebsiteDisableResult,
+  verifyWebsiteUpdateResult,
+  willTriggerBeta1NullErrorDocumentQuirk,
 } from "@/lib/garage-v30"
 import { config } from "@/config"
 import { Button } from "@/components/ui/button"
@@ -74,31 +77,85 @@ export function AdminBucketWebsiteCard({
   }, [website.indexDocument, website.errorDocument])
 
   const routingRules: WebsiteRoutingRule[] = website.routingRules
+  const nullErrorQuirkOnDocSave = willTriggerBeta1NullErrorDocumentQuirk(
+    website,
+    errorDocument.trim() || null,
+    effectivePreservesOnDisable
+  )
+  const nullErrorQuirkOnRoutingMutation = willTriggerBeta1NullErrorDocumentQuirk(
+    website,
+    website.errorDocument,
+    effectivePreservesOnDisable
+  )
+
+  // Unified write + full-config verification helper shared by Enable, Save Documents, and Routing Rules.
+  const applyWebsiteUpdate = async (params: {
+    actionLabel: string
+    successMessage: string
+    payload: BucketWebsiteAccess
+    expected: {
+      enabled: boolean
+      indexDocument?: string | null
+      errorDocument?: string | null
+      routingRules?: WebsiteRoutingRule[]
+    }
+    errorFallback: string
+  }): Promise<boolean> => {
+    const beforeWeb = normalizeBucketWebsite(bucket)
+    try {
+      const updated = await updateBucket.mutateAsync({
+        id: bucket.id,
+        websiteAccess: params.payload,
+      })
+      const updatedWeb = normalizeBucketWebsite(updated)
+      const verification = verifyWebsiteUpdateResult({
+        actionLabel: params.actionLabel,
+        successMessage: params.successMessage,
+        before: beforeWeb,
+        expected: params.expected,
+        after: updatedWeb,
+        preservesConfigOnDisable: effectivePreservesOnDisable,
+        routingRulesEqual: websiteRoutingRulesEqual,
+      })
+      if (verification.status === "failed") {
+        toast.error(verification.message)
+        return false
+      }
+      if (verification.status === "ok") {
+        toast.success(verification.message)
+      } else {
+        toast.warning(verification.message)
+      }
+      return true
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : params.errorFallback
+      toast.error(msg)
+      return false
+    }
+  }
 
   const handleWebsiteSwitchChange = async (checked: boolean) => {
     if (!checked) {
       setIsDisableConfirmOpen(true)
       return
     }
-    try {
-      const updated = await updateBucket.mutateAsync({
-        id: bucket.id,
-        websiteAccess: {
-          enabled: true,
-          indexDocument: indexDocument.trim() || "index.html",
-          errorDocument: errorDocument.trim() || null,
-        },
-      })
-      const updatedWeb = normalizeBucketWebsite(updated)
-      if (!updatedWeb.enabled) {
-        toast.error("Garage did not enable website access")
-        return
-      }
-      toast.success("Website access enabled")
-    } catch (error: unknown) {
-      const msg = error instanceof Error ? error.message : "Failed to enable website access"
-      toast.error(msg)
-    }
+    const targetIndex = indexDocument.trim() || "index.html"
+    const targetError = errorDocument.trim() || null
+    await applyWebsiteUpdate({
+      actionLabel: "Website access enabled",
+      successMessage: "Website access enabled",
+      payload: {
+        enabled: true,
+        indexDocument: targetIndex,
+        errorDocument: targetError,
+      },
+      expected: {
+        enabled: true,
+        indexDocument: targetIndex,
+        errorDocument: targetError,
+      },
+      errorFallback: "Failed to enable website access",
+    })
   }
 
   const handleConfirmDisableWebsite = async () => {
@@ -141,36 +198,21 @@ export function AdminBucketWebsiteCard({
       return
     }
     const nextErrorDoc = errorDocument.trim() || null
-    try {
-      const updated = await updateBucket.mutateAsync({
-        id: bucket.id,
-        websiteAccess: {
-          enabled: true,
-          indexDocument: trimmedIndex,
-          errorDocument: nextErrorDoc,
-        },
-      })
-      const updatedWeb = normalizeBucketWebsite(updated)
-      if (
-        updatedWeb.indexDocument === trimmedIndex &&
-        nextErrorDoc === null &&
-        updatedWeb.errorDocument === trimmedIndex &&
-        effectivePreservesOnDisable
-      ) {
-        toast.warning(
-          `Index document saved, but Garage v3.0.0-beta1 defaulted the cleared Error Document to "${trimmedIndex}" (known upstream beta1 quirk).`
-        )
-        return
-      }
-      if (updatedWeb.indexDocument !== trimmedIndex || updatedWeb.errorDocument !== nextErrorDoc) {
-        toast.error("Garage did not apply the requested website document changes")
-        return
-      }
-      toast.success("Website documents saved")
-    } catch (error: unknown) {
-      const msg = error instanceof Error ? error.message : "Failed to save website documents"
-      toast.error(msg)
-    }
+    await applyWebsiteUpdate({
+      actionLabel: "Website documents saved",
+      successMessage: "Website documents saved",
+      payload: {
+        enabled: true,
+        indexDocument: trimmedIndex,
+        errorDocument: nextErrorDoc,
+      },
+      expected: {
+        enabled: true,
+        indexDocument: trimmedIndex,
+        errorDocument: nextErrorDoc,
+      },
+      errorFallback: "Failed to save website documents",
+    })
   }
 
   const saveRoutingRules = async (
@@ -181,30 +223,23 @@ export function AdminBucketWebsiteCard({
     // never accidentally commits unsaved local form input from the documents editor.
     const currentIndex = website.indexDocument || "index.html"
     const currentError = website.errorDocument ?? null
-    try {
-      const updated = await updateBucket.mutateAsync({
-        id: bucket.id,
-        websiteAccess: {
-          enabled: true,
-          indexDocument: currentIndex,
-          errorDocument: currentError,
-          routingRules: nextRoutingRules,
-        },
-      })
-      const updatedWeb = normalizeBucketWebsite(updated)
-      if (!websiteRoutingRulesEqual(updatedWeb.routingRules, nextRoutingRules)) {
-        toast.error(
-          "Garage did not apply the requested Website Routing Rules (verify Garage v2.3.0+ support and refresh)."
-        )
-        return false
-      }
-      toast.success(successMsg)
-      return true
-    } catch (error: unknown) {
-      const msg = error instanceof Error ? error.message : "Failed to save website routing rules"
-      toast.error(msg)
-      return false
-    }
+    return applyWebsiteUpdate({
+      actionLabel: successMsg,
+      successMessage: successMsg,
+      payload: {
+        enabled: true,
+        indexDocument: currentIndex,
+        errorDocument: currentError,
+        routingRules: nextRoutingRules,
+      },
+      expected: {
+        enabled: true,
+        indexDocument: currentIndex,
+        errorDocument: currentError,
+        routingRules: nextRoutingRules,
+      },
+      errorFallback: "Failed to save website routing rules",
+    })
   }
 
   const handleAddRoutingRule = async () => {
@@ -305,6 +340,12 @@ export function AdminBucketWebsiteCard({
                 )}
                 {" "}· Routing rules: <strong>{routingRules.length}</strong>
               </div>
+              {willTriggerBeta1NullErrorDocumentQuirk(website, website.errorDocument, effectivePreservesOnDisable) && (
+                <div className="text-amber-700 dark:text-amber-300 pt-1">
+                  Note (Garage v3.0.0-beta1): Re-enabling Website while Error Document is unset may
+                  default Error Document to <code>{website.indexDocument}</code>.
+                </div>
+              )}
             </div>
           )}
 
@@ -346,6 +387,14 @@ export function AdminBucketWebsiteCard({
               </div>
             </div>
 
+            {nullErrorQuirkOnDocSave && (
+              <p className="text-xs text-amber-700 dark:text-amber-300">
+                Note (Garage v3.0.0-beta1): Saving with an empty Error Document may default Error
+                Document to the previous Index Document (<code>{website.indexDocument}</code>) due
+                to an upstream beta1 quirk. Set an explicit Error Document to avoid this.
+              </p>
+            )}
+
             <Button
               size="sm"
               variant="secondary"
@@ -373,6 +422,15 @@ export function AdminBucketWebsiteCard({
                   </Button>
                 )}
               </div>
+
+              {supportsRoutingRules && nullErrorQuirkOnRoutingMutation && (
+                <p className="text-xs text-amber-700 dark:text-amber-300">
+                  Note (Garage v3.0.0-beta1): Because Error Document is currently unset, adding or
+                  removing a routing rule may also set Error Document to{" "}
+                  <code>{website.indexDocument}</code>. Set an explicit Error Document first if you
+                  want to control it.
+                </p>
+              )}
 
               {!supportsRoutingRules ? (
                 <p className="text-xs text-muted-foreground">
@@ -530,6 +588,12 @@ export function AdminBucketWebsiteCard({
                 Redirect matching website requests (Garage v2.3+).
               </DialogDescription>
             </DialogHeader>
+            {nullErrorQuirkOnRoutingMutation && (
+              <div className="rounded-md border border-amber-500/50 bg-amber-500/10 p-2.5 text-xs text-amber-900 dark:text-amber-200">
+                Note (Garage v3.0.0-beta1): Error Document is currently unset, so adding a routing
+                rule may also default Error Document to <code>{website.indexDocument}</code>.
+              </div>
+            )}
             <div className="grid gap-3 py-2">
               <div className="grid grid-cols-2 gap-3">
                 <div className="grid gap-1.5">
