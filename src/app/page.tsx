@@ -284,6 +284,14 @@ export default function Dashboard() {
                           Draining
                         </Badge>
                       )}
+                      {typeof node.resyncQueueLen === "number" && node.resyncQueueLen > 0 && (
+                        <Badge
+                          variant="outline"
+                          className="border-amber-500/60 text-amber-700 dark:text-amber-400 text-[10px]"
+                        >
+                          Resync: {node.resyncQueueLen.toLocaleString()}
+                        </Badge>
+                      )}
                     </div>
                   </TableCell>
                 </TableRow>

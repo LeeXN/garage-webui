@@ -40,6 +40,7 @@ import {
     searchIndexedObjectsAsync,
 } from "@/lib/search-index";
 import { mergeS3WebUploadCorsRules } from "@/lib/garage-v23";
+import { enrichS3BucketStats } from "@/lib/garage-v25";
 import { createDownloadTicket } from "@/lib/download-ticket";
 
 const PRIVATE_NO_STORE = {
@@ -132,56 +133,47 @@ export async function POST(req: NextRequest) {
 
             case "listBuckets": {
                 const listBucketsCmd = new ListBucketsCommand({});
-                const bucketsData = await client.send(listBucketsCmd);
+                const bucketsData = await client.send(listBucketsCmd, {
+                    abortSignal: req.signal,
+                });
                 const buckets = bucketsData.Buckets?.map(b => ({
                     id: b.Name,
                     globalAlias: b.Name,
                     name: b.Name,
                     creationDate: b.CreationDate,
-                    objects: 0,
-                    bytes: 0,
-                    quotas: { maxSize: null, maxObjects: null }
+                    // Keep null when stats are not yet fetched/available so UI renders "—" instead of misleading 0
+                    objects: null as number | null,
+                    bytes: null as number | null,
+                    quotas: null as { maxSize: number | null; maxObjects: number | null } | null,
                 })) || [];
 
                 const adminTokenForList = process.env.GARAGE_ADMIN_TOKEN;
-                if (adminTokenForList) {
+                if (adminTokenForList && buckets.length > 0) {
                     try {
                         const garageEndpoint = (process.env.GARAGE_API_BASE_URL || "http://localhost:3903").replace(/\/+$/, "");
-                        const adminListRes = await fetch(`${garageEndpoint}/v2/ListBuckets`, {
-                            headers: { "Authorization": `Bearer ${adminTokenForList}` },
-                            redirect: "manual",
-                            signal: AbortSignal.timeout(getAuthTimeoutMs()),
+                        const budgetMs = Math.max(
+                            500,
+                            Number(process.env.S3_LIST_ENRICH_TIMEOUT_MS || getAuthTimeoutMs())
+                        );
+                        const names = buckets
+                            .map((b) => b.name)
+                            .filter((n): n is string => typeof n === "string" && n.length > 0);
+                        const { statsByName } = await enrichS3BucketStats({
+                            bucketNames: names,
+                            accessKeyId: config.accessKeyId,
+                            internalEndpoint,
+                            primaryS3Endpoint: process.env.S3_API_ENDPOINT || "http://localhost:3900",
+                            adminBaseUrl: garageEndpoint,
+                            adminToken: adminTokenForList,
+                            budgetMs,
+                            signal: req.signal,
                         });
-
-                        if (adminListRes.ok) {
-                            const adminBuckets = await adminListRes.json();
-                            const aliasToId = new Map<string, string>();
-                            adminBuckets.forEach((b: { id: string; globalAliases?: string[] }) => {
-                                b.globalAliases?.forEach((a: string) => aliasToId.set(a, b.id));
-                                aliasToId.set(b.id, b.id);
-                            });
-
-                            const chunkSize = 5;
-                            for (let i = 0; i < buckets.length; i += chunkSize) {
-                                const chunk = buckets.slice(i, i + chunkSize);
-                                await Promise.all(chunk.map(async (b) => {
-                                    const id = b.name ? aliasToId.get(b.name) : undefined;
-                                    if (id) {
-                                        try {
-                                            const infoRes = await fetch(`${garageEndpoint}/v2/GetBucketInfo?id=${encodeURIComponent(id)}`, {
-                                                headers: { "Authorization": `Bearer ${adminTokenForList}` },
-                                                redirect: "manual",
-                                                signal: AbortSignal.timeout(getAuthTimeoutMs()),
-                                            });
-                                            if (infoRes.ok) {
-                                                const info = await infoRes.json();
-                                                b.objects = info.objects;
-                                                b.bytes = info.bytes;
-                                                b.quotas = info.quotas;
-                                            }
-                                        } catch { /* ignore individual failures */ }
-                                    }
-                                }));
+                        for (const b of buckets) {
+                            const stats = b.name ? statsByName[b.name] : undefined;
+                            if (stats) {
+                                b.objects = stats.objects;
+                                b.bytes = stats.bytes;
+                                b.quotas = stats.quotas;
                             }
                         }
                     } catch (e) {
@@ -190,6 +182,52 @@ export async function POST(req: NextRequest) {
                 }
 
                 result = buckets;
+                break;
+            }
+
+            case "enrichBucketStats": {
+                const requestedNames = Array.isArray(params?.bucketNames)
+                    ? params.bucketNames
+                          .filter((n: unknown): n is string => typeof n === "string" && n.length > 0)
+                          .slice(0, 100)
+                    : [];
+                if (requestedNames.length === 0) {
+                    result = { statsByName: {}, complete: true };
+                    break;
+                }
+                // Verify S3 credentials & restrict enrichment strictly to S3-authorized buckets
+                const listBucketsCmd = new ListBucketsCommand({});
+                const bucketsData = await client.send(listBucketsCmd, {
+                    abortSignal: req.signal,
+                });
+                const allowedNames = new Set(
+                    (bucketsData.Buckets || [])
+                        .map((b) => b.Name)
+                        .filter((n): n is string => typeof n === "string" && n.length > 0)
+                );
+                const targetNames = requestedNames.filter((n: string) => allowedNames.has(n));
+
+                const adminTokenForEnrich = process.env.GARAGE_ADMIN_TOKEN;
+                if (!adminTokenForEnrich || targetNames.length === 0) {
+                    result = { statsByName: {}, complete: targetNames.length === 0 };
+                    break;
+                }
+
+                const garageEndpoint = (process.env.GARAGE_API_BASE_URL || "http://localhost:3903").replace(/\/+$/, "");
+                const budgetMs = Math.max(
+                    500,
+                    Number(process.env.S3_LIST_ENRICH_TIMEOUT_MS || getAuthTimeoutMs())
+                );
+                result = await enrichS3BucketStats({
+                    bucketNames: targetNames,
+                    accessKeyId: config.accessKeyId,
+                    internalEndpoint,
+                    primaryS3Endpoint: process.env.S3_API_ENDPOINT || "http://localhost:3900",
+                    adminBaseUrl: garageEndpoint,
+                    adminToken: adminTokenForEnrich,
+                    budgetMs,
+                    signal: req.signal,
+                });
                 break;
             }
 

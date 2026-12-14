@@ -19,7 +19,7 @@ export default function KeySettingsPage() {
   const keyId = params.keyId as string
   
   const { data: key, isLoading } = useKeyInfo(keyId)
-  const { data: allBuckets } = useBuckets()
+  const { data: allBuckets } = useBuckets({ includeStats: false })
   const updateKey = useUpdateKey()
   const allowKey = useAllowBucketKey()
   const denyKey = useDenyBucketKey()

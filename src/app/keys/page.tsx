@@ -1,7 +1,9 @@
 "use client"
 
-import { useKeys, useCreateKey, useDeleteKey } from "@/hooks/use-garage"
+import { useKeysPage, useCreateKey, useDeleteKey } from "@/hooks/use-garage"
 import { Button } from "@/components/ui/button"
+import { Badge } from "@/components/ui/badge"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { copyToClipboard } from "@/lib/utils"
 import {
   Table,
@@ -22,19 +24,44 @@ import {
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { useState } from "react"
-import { Trash2, Plus, Copy, Settings, Download } from "lucide-react"
+import { useEffect, useState } from "react"
+import { Trash2, Plus, Copy, Settings, Download, ChevronLeft, ChevronRight } from "lucide-react"
 import Link from "next/link"
 import { toast } from "sonner"
 
 export default function KeysPage() {
-  const { data: keys, isLoading } = useKeys()
+  const [pageSize, setPageSize] = useState(50)
+  const [pageOffsets, setPageOffsets] = useState<Array<string | null>>([null])
+  const currentPageIndex = pageOffsets.length - 1
+  const currentOffset = pageOffsets[currentPageIndex] ?? null
+
+  const {
+    data: keysPage,
+    isLoading: keysQueryLoading,
+    isFetching,
+    error,
+  } = useKeysPage({ offset: currentOffset, pageSize })
+  const isLoading = keysQueryLoading || (!keysPage && !error)
+  const keys = keysPage?.items
   const createKey = useCreateKey()
   const deleteKey = useDeleteKey()
   const [isCreateOpen, setIsCreateOpen] = useState(false)
   const [newKeyName, setNewKeyName] = useState("")
   
   const [createdKey, setCreatedKey] = useState<{ accessKeyId: string, secretAccessKey: string } | null>(null)
+
+  useEffect(() => {
+    if (
+      !isLoading &&
+      !isFetching &&
+      !error &&
+      currentPageIndex > 0 &&
+      keys &&
+      keys.length === 0
+    ) {
+      setPageOffsets((prev) => (prev.length > 1 ? prev.slice(0, -1) : prev))
+    }
+  }, [isLoading, isFetching, error, currentPageIndex, keys])
 
   const handleCreate = async () => {
     try {
@@ -170,14 +197,66 @@ export default function KeysPage() {
             <TableRow>
               <TableHead>Access Key ID</TableHead>
               <TableHead>Name</TableHead>
+              <TableHead>Permissions</TableHead>
+              <TableHead>Status</TableHead>
               <TableHead className="text-right">Actions</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
-            {keys?.map((key) => (
+            {isLoading ? (
+              <TableRow>
+                <TableCell colSpan={5} className="text-center h-24 text-muted-foreground">
+                  Loading...
+                </TableCell>
+              </TableRow>
+            ) : error ? (
+              <TableRow>
+                <TableCell colSpan={5} className="text-center h-24 text-destructive">
+                  Failed to load access keys: {(error as Error).message || "Unknown error"}
+                </TableCell>
+              </TableRow>
+            ) : (
+              keys?.map((key) => (
               <TableRow key={key.id}>
                 <TableCell className="font-mono text-xs">{key.id}</TableCell>
                 <TableCell>{key.name || "-"}</TableCell>
+                <TableCell>
+                  {key.permissions !== undefined || typeof key.bucketsCount === "number" ? (
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                      {key.permissions?.createBucket && (
+                        <Badge variant="secondary" className="text-[10px]">
+                          Create Bucket
+                        </Badge>
+                      )}
+                      {typeof key.bucketsCount === "number" && (
+                        <span className="text-muted-foreground">
+                          {key.bucketsCount} bucket(s)
+                        </span>
+                      )}
+                    </div>
+                  ) : (
+                    <span className="text-xs text-muted-foreground">—</span>
+                  )}
+                </TableCell>
+                <TableCell>
+                  {typeof key.expired === "boolean" ? (
+                    <div className="flex flex-col gap-0.5">
+                      <Badge
+                        variant={key.expired ? "destructive" : "outline"}
+                        className="w-fit text-[10px]"
+                      >
+                        {key.expired ? "Expired" : "Active"}
+                      </Badge>
+                      {key.expiration && (
+                        <span className="text-[11px] text-muted-foreground">
+                          Expires {new Date(key.expiration).toLocaleDateString()}
+                        </span>
+                      )}
+                    </div>
+                  ) : (
+                    <span className="text-xs text-muted-foreground">—</span>
+                  )}
+                </TableCell>
                 <TableCell className="text-right">
                   <div className="flex justify-end gap-2">
                     <Button variant="ghost" size="icon" asChild>
@@ -196,16 +275,67 @@ export default function KeysPage() {
                   </div>
                 </TableCell>
               </TableRow>
-            ))}
-            {!isLoading && keys?.length === 0 && (
+              ))
+            )}
+            {!isLoading && !error && keys?.length === 0 && (
               <TableRow>
-                <TableCell colSpan={3} className="text-center h-24 text-muted-foreground">
+                <TableCell colSpan={5} className="text-center h-24 text-muted-foreground">
                   No keys found.
                 </TableCell>
               </TableRow>
             )}
           </TableBody>
         </Table>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
+        <div className="text-xs text-muted-foreground">
+          Page {currentPageIndex + 1}
+          {keys ? ` · Showing ${keys.length} key(s)` : ""}
+          {typeof keysPage?.totalCount === "number" ? ` of ${keysPage.totalCount}` : ""}
+          {" · Live pagination"}
+        </div>
+        <div className="flex items-center gap-2">
+          <span className="text-xs text-muted-foreground">Per page</span>
+          <Select
+            value={String(pageSize)}
+            onValueChange={(val) => {
+              setPageSize(Number(val))
+              setPageOffsets([null])
+            }}
+          >
+            <SelectTrigger className="h-8 w-[78px] text-xs">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="25">25</SelectItem>
+              <SelectItem value="50">50</SelectItem>
+              <SelectItem value="100">100</SelectItem>
+            </SelectContent>
+          </Select>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={currentPageIndex === 0 || isFetching}
+            onClick={() =>
+              setPageOffsets((prev) => (prev.length > 1 ? prev.slice(0, -1) : prev))
+            }
+          >
+            <ChevronLeft className="h-4 w-4 mr-1" /> Previous
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={!keysPage?.hasMore || !keysPage?.nextOffset || isFetching}
+            onClick={() => {
+              if (keysPage?.nextOffset) {
+                setPageOffsets((prev) => [...prev, keysPage.nextOffset])
+              }
+            }}
+          >
+            Next <ChevronRight className="h-4 w-4 ml-1" />
+          </Button>
+        </div>
       </div>
     </div>
   )
