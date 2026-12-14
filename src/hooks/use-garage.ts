@@ -11,19 +11,23 @@ function useGarageToken() {
 
 // --- Cluster Status & Health ---
 
+export interface DiskPartitionSpace {
+  available: number;
+  total: number;
+}
+
 export interface NodeInfo {
   id: string;
   hostname: string;
   addr: string;
   isUp: boolean;
+  draining?: boolean;
   zone: string;
   tags: string[];
   capacity: number | null;
   partitions: number | null;
-  dataPartition: {
-    available: number;
-    total: number;
-  } | null;
+  dataPartition: DiskPartitionSpace | null;
+  metadataPartition?: DiskPartitionSpace | null;
   garageVersion?: string;
   dbEngine?: string;
 }
@@ -148,13 +152,15 @@ export function useClusterStatus(refetchInterval: number = 0) {
                 return {
                     id: n.id,
                     hostname: n.hostname || detailedInfo?.hostname || "",
-                    addr: n.addr,
-                    isUp: n.isUp,
-                    zone: n.role?.zone || "",
-                    tags: n.role?.tags || [],
-                    capacity: n.role?.capacity || null,
+                    addr: n.addr || detailedInfo?.addr || "",
+                    isUp: typeof n.isUp === "boolean" ? n.isUp : Boolean(detailedInfo?.isUp),
+                    draining: Boolean(n.draining ?? detailedInfo?.draining ?? false),
+                    zone: n.role?.zone || detailedInfo?.role?.zone || "",
+                    tags: n.role?.tags || detailedInfo?.role?.tags || [],
+                    capacity: n.role?.capacity ?? detailedInfo?.role?.capacity ?? null,
                     partitions,
-                    dataPartition: n.dataPartition || null,
+                    dataPartition: n.dataPartition || detailedInfo?.dataPartition || null,
+                    metadataPartition: n.metadataPartition || detailedInfo?.metadataPartition || null,
                     garageVersion: n.garageVersion || detailedInfo?.garageVersion,
                     dbEngine: detailedInfo?.dbEngine
                 };
@@ -183,6 +189,16 @@ export interface LocalNodeInfo {
   garageFeatures?: string[] | null;
   rustVersion: string;
   dbEngine: string;
+  addr?: string | null;
+  isUp?: boolean | null;
+  draining?: boolean | null;
+  dataPartition?: DiskPartitionSpace | null;
+  metadataPartition?: DiskPartitionSpace | null;
+  role?: {
+    zone: string;
+    capacity: number | null;
+    tags: string[];
+  } | null;
 }
 
 export function useSelfNodeInfo() {
@@ -444,6 +460,7 @@ export interface BucketInfo extends Bucket {
   keys: {
     accessKeyId: string;
     name: string;
+    bucketLocalAliases?: string[];
     permissions: {
       read: boolean;
       write: boolean;
@@ -672,6 +689,7 @@ export interface KeyDetails extends KeyInfo {
   buckets: {
     id: string;
     globalAliases: string[];
+    localAliases?: string[];
     permissions: {
       read: boolean;
       write: boolean;
@@ -748,26 +766,75 @@ export function useUpdateKey() {
 
 // --- Layout ---
 
+export interface ComputationStatNode {
+  id: string;
+  tags: string[];
+  storedPartitions: number;
+  newPartitions: number;
+  totalCapacity: number;
+  usableCapacity: number;
+}
+
+export interface ComputationStatZone {
+  name: string;
+  nodes: ComputationStatNode[];
+  totalReplicatedPartitions: number;
+  uniquePartitions: number;
+  totalCapacity: number;
+  usableCapacity: number;
+}
+
+export interface ComputationStat {
+  replicationFactor: number;
+  effectiveZoneRedundancy: number;
+  partitionSize: number;
+  previousPartitionSize?: number | null;
+  lowPartitionSize: boolean;
+  usableCapacity: number;
+  totalCapacity: number;
+  effectiveCapacity: number;
+  lowUsableCapacity: boolean;
+  totalMovedPartitions?: number | null;
+  zones: ComputationStatZone[];
+}
+
 export interface ClusterLayout {
   version: number;
   parameters?: {
     zoneRedundancy?: { atLeast: number } | "maximum" | number;
     [key: string]: any;
   };
+  partitionSize?: number;
   roles: {
     id: string;
     zone: string;
     capacity: number | null;
     tags: string[];
     storedPartitions?: number;
+    usableCapacity?: number;
   }[];
   stagedRoleChanges: {
     id: string;
-    zone: string;
-    capacity: number | null;
-    tags: string[];
-    remove: boolean;
+    zone?: string;
+    capacity?: number | null;
+    tags?: string[];
+    remove?: boolean;
   }[];
+  stagedParameters?: Record<string, unknown> | null;
+}
+
+export type PreviewClusterLayoutResponse =
+  | { error: string }
+  | {
+      message: string[];
+      newLayout: ClusterLayout;
+      statistics?: ComputationStat | null;
+    };
+
+export interface ApplyClusterLayoutResponse {
+  message: string[];
+  layout: ClusterLayout;
+  statistics?: ComputationStat | null;
 }
 
 export function useClusterLayout() {
@@ -777,17 +844,32 @@ export function useClusterLayout() {
   });
 }
 
+export function usePreviewClusterLayout() {
+  return useMutation({
+    mutationFn: () =>
+      garageFetch<PreviewClusterLayoutResponse>("/v2/PreviewClusterLayoutChanges", {
+        method: "POST",
+      }),
+  });
+}
+
 export function useApplyClusterLayout() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (version: number) => 
-      garageFetch(`/v2/ApplyClusterLayout`, {
+    mutationFn: (version: number) =>
+      garageFetch<ApplyClusterLayoutResponse>(`/v2/ApplyClusterLayout`, {
         method: "POST",
         body: JSON.stringify({ version }),
       }),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["layout"] });
-      queryClient.invalidateQueries({ queryKey: ["status"] });
+    onSuccess: async (data) => {
+      if (data?.layout) {
+        queryClient.setQueryData(["layout"], data.layout);
+      }
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["layout"] }),
+        queryClient.invalidateQueries({ queryKey: ["status"] }),
+        queryClient.invalidateQueries({ queryKey: ["health"] }),
+      ]);
     },
   });
 }
@@ -795,13 +877,15 @@ export function useApplyClusterLayout() {
 export function useRevertClusterLayout() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (version: number) => 
-      garageFetch(`/v2/RevertClusterLayout`, {
+    mutationFn: () =>
+      garageFetch<ClusterLayout>(`/v2/RevertClusterLayout`, {
         method: "POST",
-        body: JSON.stringify({ version }),
       }),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["layout"] });
+    onSuccess: async (data) => {
+      if (data) {
+        queryClient.setQueryData(["layout"], data);
+      }
+      await queryClient.invalidateQueries({ queryKey: ["layout"] });
     },
   });
 }
