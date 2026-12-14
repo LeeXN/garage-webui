@@ -3,6 +3,15 @@ import { garageFetch, garageFetchText } from "@/lib/api-client";
 import { useState, useEffect } from "react";
 import { useAuth } from "@/lib/auth-context";
 import { isGarageV21OrV22 } from "@/lib/garage-v23";
+import {
+  fetchBucketsPage,
+  fetchKeysPage,
+  isEndpointNotFoundError,
+  isGaragePreV25,
+  isGarageV25Line,
+  normalizeBucketInfoEntry,
+  type PaginatedFetchResult,
+} from "@/lib/garage-v25";
 
 function useGarageToken() {
   const { adminToken } = useAuth();
@@ -16,18 +25,27 @@ export interface DiskPartitionSpace {
   total: number;
 }
 
+export interface ConnectionParameters {
+  region: string;
+  s3Endpoint?: string | null;
+  s3UsePathStyle?: boolean | null;
+  k2vEndpoint?: string | null;
+}
+
 export interface NodeInfo {
   id: string;
   hostname: string;
   addr: string;
   isUp: boolean;
   draining?: boolean;
+  resyncQueueLen?: number | null;
   zone: string;
   tags: string[];
   capacity: number | null;
   partitions: number | null;
   dataPartition: DiskPartitionSpace | null;
   metadataPartition?: DiskPartitionSpace | null;
+  connectionParameters?: ConnectionParameters | null;
   garageVersion?: string;
   dbEngine?: string;
 }
@@ -155,12 +173,15 @@ export function useClusterStatus(refetchInterval: number = 0) {
                     addr: n.addr || detailedInfo?.addr || "",
                     isUp: typeof n.isUp === "boolean" ? n.isUp : Boolean(detailedInfo?.isUp),
                     draining: Boolean(n.draining ?? detailedInfo?.draining ?? false),
+                    resyncQueueLen:
+                      typeof n.resyncQueueLen === "number" ? n.resyncQueueLen : null,
                     zone: n.role?.zone || detailedInfo?.role?.zone || "",
                     tags: n.role?.tags || detailedInfo?.role?.tags || [],
                     capacity: n.role?.capacity ?? detailedInfo?.role?.capacity ?? null,
                     partitions,
                     dataPartition: n.dataPartition || detailedInfo?.dataPartition || null,
                     metadataPartition: n.metadataPartition || detailedInfo?.metadataPartition || null,
+                    connectionParameters: detailedInfo?.connectionParameters || null,
                     garageVersion: n.garageVersion || detailedInfo?.garageVersion,
                     dbEngine: detailedInfo?.dbEngine
                 };
@@ -189,6 +210,7 @@ export interface LocalNodeInfo {
   garageFeatures?: string[] | null;
   rustVersion: string;
   dbEngine: string;
+  connectionParameters?: ConnectionParameters | null;
   addr?: string | null;
   isUp?: boolean | null;
   draining?: boolean | null;
@@ -382,7 +404,9 @@ export function useNodeStatistics(node: string = "*", refetchInterval: number = 
 export interface Bucket {
   id: string;
   globalAliases: string[];
-  localAliases: any[];
+  localAliases?: any[];
+  websiteAccess?: boolean;
+  created?: string;
   objects?: number;
   bytes?: number;
   quotas?: {
@@ -469,10 +493,18 @@ export interface BucketInfo extends Bucket {
   }[];
 }
 
-export function useBuckets() {
+export function useBuckets(options?: { includeStats?: boolean }) {
   const { mode, adminToken, s3Credentials } = useAuth();
-  return useQuery({
-    queryKey: ["buckets", mode],
+  const includeStats = options?.includeStats ?? true;
+  const selfNodeQuery = useSelfNodeInfo();
+  const selfNodeVersion = selfNodeQuery.data?.garageVersion ?? null;
+  const canQueryAdmin =
+    mode === "ADMIN" &&
+    !!adminToken &&
+    (!includeStats || selfNodeQuery.isFetched);
+
+  return useQuery<Bucket[]>({
+    queryKey: ["buckets", mode, includeStats, includeStats ? selfNodeVersion : "light"],
     queryFn: async () => {
       if (mode === "S3" && s3Credentials) {
          const res = await fetch("/api/s3", {
@@ -489,27 +521,75 @@ export function useBuckets() {
          return res.json();
       }
 
+      if (!includeStats) {
+        return garageFetch<Bucket[]>("/v2/ListBuckets");
+      }
+
+      // Garage v2.5+: single bulk request via /v2/ListBucketsInfo (never fall back to N+1 on 5xx)
+      if (isGarageV25Line(selfNodeVersion)) {
+        const bulk = await garageFetch<BucketInfo[]>("/v2/ListBucketsInfo");
+        return (Array.isArray(bulk) ? bulk : []).map(normalizeBucketInfoEntry);
+      }
+
+      if (!isGaragePreV25(selfNodeVersion)) {
+        try {
+          const bulk = await garageFetch<BucketInfo[]>("/v2/ListBucketsInfo");
+          return (Array.isArray(bulk) ? bulk : []).map(normalizeBucketInfoEntry);
+        } catch (err) {
+          if (!isEndpointNotFoundError(err)) {
+            throw err;
+          }
+        }
+      }
+
       const buckets = await garageFetch<Bucket[]>("/v2/ListBuckets");
-      // Fetch details for each bucket to get stats (objects and bytes)
-      // We limit concurrency to avoid overwhelming the browser/server if there are many buckets
-      const detailedBuckets = [];
+      const detailedBuckets: Bucket[] = [];
       const chunkSize = 5;
       for (let i = 0; i < buckets.length; i += chunkSize) {
           const chunk = buckets.slice(i, i + chunkSize);
           const results = await Promise.all(chunk.map(async (b) => {
               try {
-                  const info = await garageFetch<BucketInfo>(`/v2/GetBucketInfo?id=${b.id}`);
-                  return { ...b, objects: info.objects, bytes: info.bytes, quotas: info.quotas };
+                  const info = await garageFetch<BucketInfo>(`/v2/GetBucketInfo?id=${encodeURIComponent(b.id)}`);
+                  return normalizeBucketInfoEntry({ ...b, ...info });
               } catch (e) {
                   console.warn(`Failed to fetch info for bucket ${b.id}`, e);
-                  return b;
+                  return normalizeBucketInfoEntry(b);
               }
           }));
           detailedBuckets.push(...results);
       }
       return detailedBuckets;
     },
-    enabled: !!(mode === "ADMIN" ? adminToken : s3Credentials),
+    enabled: mode === "S3" ? !!s3Credentials : canQueryAdmin,
+    retry: false,
+  });
+}
+
+export function useBucketsPage(params: {
+  offset?: string | null;
+  pageSize?: number;
+  enabled?: boolean;
+}) {
+  const { mode, adminToken } = useAuth();
+  const selfNodeQuery = useSelfNodeInfo();
+  const selfNodeVersion = selfNodeQuery.data?.garageVersion ?? null;
+  const pageSize = params.pageSize ?? 50;
+  const offset = params.offset ?? null;
+
+  return useQuery<PaginatedFetchResult<Bucket>>({
+    queryKey: ["buckets", "page", offset, pageSize, selfNodeVersion],
+    queryFn: () =>
+      fetchBucketsPage({
+        selfNodeVersion,
+        offset,
+        pageSize,
+        fetchJson: <T,>(path: string) => garageFetch<T>(path),
+      }),
+    enabled:
+      (params.enabled ?? true) &&
+      mode === "ADMIN" &&
+      !!adminToken &&
+      selfNodeQuery.isFetched,
     retry: false,
   });
 }
@@ -677,7 +757,16 @@ export function useDenyBucketKey() {
 
 export interface KeyInfo {
   id: string;
+  accessKeyId?: string;
   name: string;
+  created?: string | null;
+  expiration?: string | null;
+  expired?: boolean;
+  permissions?: {
+    createBucket: boolean;
+  };
+  bucketsCount?: number;
+  totalLinkedBucketsCount?: number;
 }
 
 export interface KeyDetails extends KeyInfo {
@@ -704,6 +793,31 @@ export function useKeys() {
     queryKey: ["keys"],
     queryFn: () => garageFetch<KeyInfo[]>("/v2/ListKeys"),
     enabled: !!token,
+    retry: false,
+  });
+}
+
+export function useKeysPage(params: {
+  offset?: string | null;
+  pageSize?: number;
+  enabled?: boolean;
+}) {
+  const token = useGarageToken();
+  const selfNodeQuery = useSelfNodeInfo();
+  const selfNodeVersion = selfNodeQuery.data?.garageVersion ?? null;
+  const pageSize = params.pageSize ?? 50;
+  const offset = params.offset ?? null;
+
+  return useQuery<PaginatedFetchResult<KeyInfo>>({
+    queryKey: ["keys", "page", offset, pageSize, selfNodeVersion],
+    queryFn: () =>
+      fetchKeysPage({
+        selfNodeVersion,
+        offset,
+        pageSize,
+        fetchJson: <T,>(path: string) => garageFetch<T>(path),
+      }),
+    enabled: (params.enabled ?? true) && !!token && selfNodeQuery.isFetched,
     retry: false,
   });
 }

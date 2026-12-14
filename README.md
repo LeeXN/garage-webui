@@ -8,11 +8,12 @@ Because Garage evolves its Admin API across minor and major releases, **`main` a
 
 | Garage Version | Recommended Branch | Release Tag(s) | Admin API & Feature Notes |
 |----------------|--------------------|----------------|---------------------------|
-| **v2.4.0 – v2.4.1** *(Latest supported)* | `main` *(maintenance branch `garage-v2.4` created on release)* | *(pending release)* | Garage `v2.4.1` has no Admin API changes vs `v2.4.0`; adds structured layout preview/apply computation statistics (`PreviewClusterLayoutChanges` / `ApplyClusterLayout`), node `draining` status & `metadataPartition` disk usage, and zero-permission local-alias handling (#1498). Backward-compatible with v2.1–v2.3. |
+| **v2.5.0 – v2.6.0** *(Latest supported)* | `main` *(maintenance branch `garage-v2.5` created on release)* | *(pending release)* | Garage `v2.6.0` has no Admin API schema changes vs `v2.5.0`; migrates Buckets & Keys pages to server-paginated `/v2/ListBucketsInfo` and `/v2/ListKeysInfo` (inclusive keyset pagination), surfaces `NodeResp.resyncQueueLen` and node `connectionParameters` (region, S3/K2V endpoints, addressing style). Note: Garage `v2.5.0+` restricts S3 BucketLifecycle calls to keys with `owner` permission. Backward-compatible with v2.1–v2.4. |
+| **v2.4.0 – v2.4.1** | `garage-v2.4` | `v2.4.1-20261214` | Garage `v2.4.1` has no Admin API changes vs `v2.4.0`; structured layout preview/apply computation statistics (`PreviewClusterLayoutChanges` / `ApplyClusterLayout`), staged role & parameter diff warnings, node `draining` status & `metadataPartition` disk usage, and zero-permission local-alias handling (#1498). |
 | **v2.3.x** | `garage-v2.3` | `v2.3.0-20261214` | Admin API CORS & Lifecycle rules (with expiration deletion confirmation), Website routing rules, structured `GetClusterStatistics`, structured `GetNodeStatistics` (block manager & table stats). |
 | **v2.1.x – v2.2.x** | `garage-v2.1` | `v2.1.0-20261214` | Garage `v2.2.0` has no Admin API v2 schema changes vs `v2.1.0`; includes recursive object search & optional SQLite FTS5 indexing. |
 | **v2.1.0** *(Legacy tag)* | `garage-v2.1` | `v2.1.0-20251211` | Initial Garage `v2.1.0` WebUI release (prior to recursive object search). |
-| **v2.5.x–v2.6.x / v3.0.x** | *(Tracked via Issues [#4](https://github.com/LeeXN/garage-webui/issues/4), [#5](https://github.com/LeeXN/garage-webui/issues/5))* | — | Upcoming dedicated adaptation branches (`garage-v2.5`, `garage-v3.0`). |
+| **v3.0.x** | *(Tracked via Issue [#5](https://github.com/LeeXN/garage-webui/issues/5))* | — | Upcoming dedicated adaptation branch (`garage-v3.0`). |
 
 > Maintenance branches (`garage-v*`) receive essential bug fixes and security fixes without backporting newer Garage API features. If you run a pinned Garage version in production, checkout the matching `garage-v*` branch or pull the matching release tag.
 

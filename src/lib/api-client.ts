@@ -32,13 +32,22 @@ export const garageFetch = async <T>(path: string, options: RequestInit = {}): P
       }
     }
     let errorMessage = response.statusText;
+    let errorCode: string | undefined;
     try {
       const errorData = await response.json();
       errorMessage = errorData.message || errorData.error || errorMessage;
-    } catch (e) {
+      if (typeof errorData.code === "string") {
+        errorCode = errorData.code;
+      }
+    } catch {
       // ignore json parse error
     }
-    throw new Error(errorMessage);
+    const err = new Error(errorMessage) as Error & { status?: number; code?: string };
+    err.status = response.status;
+    if (errorCode) {
+      err.code = errorCode;
+    }
+    throw err;
   }
 
   if (response.status === 204) {

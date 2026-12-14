@@ -13,7 +13,7 @@ interface KeyPermissionsDialogProps {
 }
 
 export function KeyPermissionsDialog({ keyId, keyName, open, onOpenChange }: KeyPermissionsDialogProps) {
-  const { data: buckets } = useBuckets()
+  const { data: buckets } = useBuckets({ includeStats: false })
   const { data: keyInfo, isLoading } = useKeyInfo(keyId)
   const allowKey = useAllowBucketKey()
   const denyKey = useDenyBucketKey()

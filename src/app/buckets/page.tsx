@@ -1,6 +1,6 @@
 "use client"
 
-import { useBuckets, useCreateBucket, useDeleteBucket } from "@/hooks/use-garage"
+import { useBucketsPage, useCreateBucket, useDeleteBucket } from "@/hooks/use-garage"
 import { Button } from "@/components/ui/button"
 import {
   Table,
@@ -22,7 +22,8 @@ import {
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { useState, useEffect } from "react"
-import { Trash2, Plus, Settings, FolderOpen } from "lucide-react"
+import { Trash2, Plus, Settings, FolderOpen, ChevronLeft, ChevronRight } from "lucide-react"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import Link from "next/link"
 import { toast } from "sonner"
 import { useAuth } from "@/lib/auth-context"
@@ -44,10 +45,41 @@ interface S3BucketInfo {
 export default function BucketsPage() {
   const { mode, s3Credentials } = useAuth()
   
+  // Admin Mode Pagination State (inclusive keyset pagination for Garage v2.5+ /v2/ListBucketsInfo)
+  const [pageSize, setPageSize] = useState(50)
+  const [pageOffsets, setPageOffsets] = useState<Array<string | null>>([null])
+  const currentPageIndex = pageOffsets.length - 1
+  const currentOffset = pageOffsets[currentPageIndex] ?? null
+
   // Admin Mode Hooks
-  const { data: adminBuckets, isLoading: adminLoading } = useBuckets()
+  const {
+    data: adminBucketsPage,
+    isLoading: adminLoading,
+    isFetching: adminFetching,
+    error: adminError,
+  } = useBucketsPage({
+    offset: currentOffset,
+    pageSize,
+    enabled: mode === "ADMIN",
+  })
+  const adminBuckets = adminBucketsPage?.items
   const createBucket = useCreateBucket()
   const deleteBucket = useDeleteBucket()
+
+  // If the last item on a page > 1 was deleted, step back cleanly to the previous page
+  useEffect(() => {
+    if (
+      mode === "ADMIN" &&
+      !adminLoading &&
+      !adminFetching &&
+      !adminError &&
+      currentPageIndex > 0 &&
+      adminBuckets &&
+      adminBuckets.length === 0
+    ) {
+      setPageOffsets((prev) => (prev.length > 1 ? prev.slice(0, -1) : prev))
+    }
+  }, [mode, adminLoading, adminFetching, adminError, currentPageIndex, adminBuckets])
   
   // S3 Mode State
   const [s3Buckets, setS3Buckets] = useState<S3BucketInfo[]>([])
@@ -157,7 +189,10 @@ export default function BucketsPage() {
   }
 
   const displayBuckets = mode === "S3" ? s3Buckets : adminBuckets
-  const isLoading = mode === "S3" ? s3Loading : adminLoading
+  const isLoading =
+    mode === "S3"
+      ? s3Loading
+      : adminLoading || (!adminBucketsPage && !adminError)
 
   return (
     <div className="space-y-6">
@@ -215,6 +250,12 @@ export default function BucketsPage() {
             {isLoading ? (
                 <TableRow>
                     <TableCell colSpan={mode === "ADMIN" ? 5 : 4} className="text-center">Loading...</TableCell>
+                </TableRow>
+            ) : mode === "ADMIN" && adminError ? (
+                <TableRow>
+                    <TableCell colSpan={5} className="text-center text-destructive">
+                        Failed to load buckets: {(adminError as Error).message || "Unknown error"}
+                    </TableCell>
                 </TableRow>
             ) : displayBuckets?.length === 0 ? (
                 <TableRow>
@@ -287,6 +328,59 @@ export default function BucketsPage() {
           </TableBody>
         </Table>
       </div>
+
+      {mode === "ADMIN" && (
+        <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
+          <div className="text-xs text-muted-foreground">
+            Page {currentPageIndex + 1}
+            {adminBuckets ? ` · Showing ${adminBuckets.length} bucket(s)` : ""}
+            {typeof adminBucketsPage?.totalCount === "number"
+              ? ` of ${adminBucketsPage.totalCount}`
+              : ""}
+          </div>
+          <div className="flex items-center gap-2">
+            <span className="text-xs text-muted-foreground">Per page</span>
+            <Select
+              value={String(pageSize)}
+              onValueChange={(val) => {
+                setPageSize(Number(val))
+                setPageOffsets([null])
+              }}
+            >
+              <SelectTrigger className="h-8 w-[78px] text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="25">25</SelectItem>
+                <SelectItem value="50">50</SelectItem>
+                <SelectItem value="100">100</SelectItem>
+              </SelectContent>
+            </Select>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={currentPageIndex === 0 || adminFetching}
+              onClick={() =>
+                setPageOffsets((prev) => (prev.length > 1 ? prev.slice(0, -1) : prev))
+              }
+            >
+              <ChevronLeft className="h-4 w-4 mr-1" /> Previous
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={!adminBucketsPage?.hasMore || !adminBucketsPage?.nextOffset || adminFetching}
+              onClick={() => {
+                if (adminBucketsPage?.nextOffset) {
+                  setPageOffsets((prev) => [...prev, adminBucketsPage.nextOffset])
+                }
+              }}
+            >
+              Next <ChevronRight className="h-4 w-4 ml-1" />
+            </Button>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

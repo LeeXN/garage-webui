@@ -29,6 +29,10 @@ import {
   summarizeStagedLayoutDiff,
   type StagedLayoutDiffSummary,
 } from "@/lib/garage-v24"
+import {
+  formatConnectionParameters,
+  mergeNodeResyncQueueLen,
+} from "@/lib/garage-v25"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle, CardDescription, CardFooter } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
@@ -373,6 +377,8 @@ export default function ClusterPage() {
       addr: statusNode?.addr || "-",
       isUp: statusNode?.isUp,
       draining: Boolean(statusNode?.draining),
+      resyncQueueLen: statusNode?.resyncQueueLen ?? null,
+      connectionParameters: statusNode?.connectionParameters ?? null,
       zone: roleNode?.zone || "",
       capacity: roleNode?.capacity,
       tags: roleNode?.tags || [],
@@ -394,6 +400,9 @@ export default function ClusterPage() {
 
   const garageVersion = status?.nodes?.[0]?.garageVersion || "-"
   const dbEngine = status?.nodes?.[0]?.dbEngine || "-"
+  const primaryConnParams = mergedNodes
+    .map((n) => formatConnectionParameters(n.connectionParameters))
+    .find((p) => p !== null) ?? null
   
   // Use the calculated redundancy (replication factor) from status
   let redundancyDisplay = status?.redundancy ? status.redundancy.toString() : "-"
@@ -475,6 +484,43 @@ export default function ClusterPage() {
         </Card>
       </div>
 
+      {primaryConnParams && (
+        <Card>
+          <CardHeader className="pb-3">
+            <CardTitle className="text-base">Client Connection Parameters</CardTitle>
+            <CardDescription>
+              Reported by Garage node info for configuring S3 and K2V clients.
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 text-sm">
+              <div className="rounded-md border p-3">
+                <div className="text-xs text-muted-foreground">S3 Region</div>
+                <div className="font-mono font-semibold mt-0.5">{primaryConnParams.region}</div>
+              </div>
+              <div className="rounded-md border p-3">
+                <div className="text-xs text-muted-foreground">S3 Endpoint</div>
+                <div className="font-mono text-xs mt-1 break-all">
+                  {primaryConnParams.s3Endpoint || "—"}
+                </div>
+              </div>
+              <div className="rounded-md border p-3">
+                <div className="text-xs text-muted-foreground">S3 Addressing Style</div>
+                <div className="font-medium mt-0.5">
+                  {primaryConnParams.s3AddressingStyle || "—"}
+                </div>
+              </div>
+              <div className="rounded-md border p-3">
+                <div className="text-xs text-muted-foreground">K2V Endpoint</div>
+                <div className="font-mono text-xs mt-1 break-all">
+                  {primaryConnParams.k2vEndpoint || "—"}
+                </div>
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
       <Card>
         <CardHeader>
             <CardTitle>Connect Node</CardTitle>
@@ -554,6 +600,7 @@ export default function ClusterPage() {
                 const nodeStats: NodeStatistics | undefined = nodeStatsRes?.success?.[node.id]
                 const nodeStatsErr: string | undefined = nodeStatsRes?.error?.[node.id]
                 const bm = nodeStats?.blockManagerStats
+                const resyncQueueLen = mergeNodeResyncQueueLen(node.resyncQueueLen, bm?.resyncQueueLen)
                 const dataUsage = computePartitionUsage(node.dataPartition)
                 const metaUsage = computePartitionUsage(node.metadataPartition)
                 return (
@@ -603,17 +650,27 @@ export default function ClusterPage() {
                     )}
                   </TableCell>
                   <TableCell>
-                    {bm ? (
+                    {bm || resyncQueueLen !== null ? (
                       <div className="text-xs space-y-0.5">
-                        <div>{bm.rcEntries.toLocaleString()} blocks</div>
-                        <div className="flex items-center gap-1 text-muted-foreground">
-                          <span>resync: {bm.resyncQueueLen}</span>
-                          {bm.resyncErrors > 0 && (
-                            <Badge variant="destructive" className="text-[10px] h-4 px-1">
-                              {bm.resyncErrors} err
-                            </Badge>
-                          )}
-                        </div>
+                        {bm && <div>{bm.rcEntries.toLocaleString()} blocks</div>}
+                        {resyncQueueLen !== null && (
+                          <div className="flex items-center gap-1 text-muted-foreground">
+                            <span
+                              className={
+                                resyncQueueLen > 0
+                                  ? "text-amber-700 dark:text-amber-400 font-medium"
+                                  : undefined
+                              }
+                            >
+                              resync: {resyncQueueLen.toLocaleString()}
+                            </span>
+                            {bm && bm.resyncErrors > 0 && (
+                              <Badge variant="destructive" className="text-[10px] h-4 px-1">
+                                {bm.resyncErrors} err
+                              </Badge>
+                            )}
+                          </div>
+                        )}
                       </div>
                     ) : (
                       <span className="text-xs text-muted-foreground">-</span>
@@ -638,11 +695,11 @@ export default function ClusterPage() {
                   </TableCell>
                   <TableCell className="text-right">
                     <div className="flex justify-end gap-2">
-                        {(nodeStats || nodeStatsErr) && (
+                        {(nodeStats || nodeStatsErr || node.connectionParameters) && (
                             <Button
                                 variant="ghost"
                                 size="icon"
-                                title="View Node Statistics"
+                                title="View Node Details & Statistics"
                                 onClick={() => setStatsNodeId(node.id)}
                             >
                                 <BarChart3 className="h-4 w-4" />
@@ -728,7 +785,7 @@ export default function ClusterPage() {
       <Dialog open={!!statsNodeId} onOpenChange={(open) => !open && setStatsNodeId(null)}>
         <DialogContent className="sm:max-w-[760px] max-h-[85vh] overflow-y-auto">
           <DialogHeader>
-            <DialogTitle>Node Statistics</DialogTitle>
+            <DialogTitle>Node Details & Statistics</DialogTitle>
             <DialogDescription className="font-mono text-xs break-all">
               Node {statsNodeId}
             </DialogDescription>
@@ -736,69 +793,106 @@ export default function ClusterPage() {
           {(() => {
             const selectedStats = statsNodeId ? nodeStatsRes?.success?.[statsNodeId] : undefined
             const selectedErr = statsNodeId ? nodeStatsRes?.error?.[statsNodeId] : undefined
-            if (!selectedStats) {
-              return (
-                <div className="text-sm text-muted-foreground">
-                  {selectedErr
-                    ? `Failed to query node statistics: ${selectedErr}`
-                    : "Statistics unavailable for this node."}
-                </div>
-              )
-            }
-            const bm = selectedStats.blockManagerStats
-            const tables = selectedStats.tableStats
+            const selectedNode = statsNodeId ? mergedNodes.find((n) => n.id === statsNodeId) : undefined
+            const selectedConn = formatConnectionParameters(selectedNode?.connectionParameters)
+            const bm = selectedStats?.blockManagerStats
+            const tables = selectedStats?.tableStats
+            const effectiveResyncLen = mergeNodeResyncQueueLen(
+              selectedNode?.resyncQueueLen,
+              bm?.resyncQueueLen
+            )
             return (
               <div className="space-y-4 py-2">
-                {bm && (
-                  <div className="grid grid-cols-3 gap-3">
-                    <div className="rounded-md border p-3">
-                      <div className="text-xs text-muted-foreground">RC Entries (Blocks)</div>
-                      <div className="text-xl font-bold">{bm.rcEntries.toLocaleString()}</div>
-                    </div>
-                    <div className="rounded-md border p-3">
-                      <div className="text-xs text-muted-foreground">Resync Queue</div>
-                      <div className="text-xl font-bold">{bm.resyncQueueLen.toLocaleString()}</div>
-                    </div>
-                    <div className="rounded-md border p-3">
-                      <div className="text-xs text-muted-foreground">Resync Errors</div>
-                      <div className={`text-xl font-bold ${bm.resyncErrors > 0 ? "text-destructive" : ""}`}>
-                        {bm.resyncErrors.toLocaleString()}
+                {selectedConn && (
+                  <div className="rounded-md border p-3 space-y-2 text-xs">
+                    <div className="font-semibold">Connection Parameters</div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <span className="text-muted-foreground">Region: </span>
+                        <span className="font-mono">{selectedConn.region}</span>
                       </div>
+                      <div>
+                        <span className="text-muted-foreground">Addressing: </span>
+                        <span>{selectedConn.s3AddressingStyle || "—"}</span>
+                      </div>
+                      <div className="col-span-2">
+                        <span className="text-muted-foreground">S3 Endpoint: </span>
+                        <span className="font-mono break-all">{selectedConn.s3Endpoint || "—"}</span>
+                      </div>
+                      {selectedConn.k2vEndpoint && (
+                        <div className="col-span-2">
+                          <span className="text-muted-foreground">K2V Endpoint: </span>
+                          <span className="font-mono break-all">{selectedConn.k2vEndpoint}</span>
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}
 
-                {tables && tables.length > 0 ? (
-                  <div className="rounded-md border">
-                    <Table>
-                      <TableHeader>
-                        <TableRow>
-                          <TableHead>Table</TableHead>
-                          <TableHead className="text-right">Items</TableHead>
-                          <TableHead className="text-right">Merkle Items</TableHead>
-                          <TableHead className="text-right">Merkle Queue</TableHead>
-                          <TableHead className="text-right">Insert Queue</TableHead>
-                          <TableHead className="text-right">GC Queue</TableHead>
-                        </TableRow>
-                      </TableHeader>
-                      <TableBody>
-                        {tables.map((t) => (
-                          <TableRow key={t.tableName}>
-                            <TableCell className="font-mono text-xs">{t.tableName}</TableCell>
-                            <TableCell className="text-right font-mono text-xs">{t.items.toLocaleString()}</TableCell>
-                            <TableCell className="text-right font-mono text-xs">{t.merkleItems.toLocaleString()}</TableCell>
-                            <TableCell className="text-right font-mono text-xs">{t.merkleQueueLen.toLocaleString()}</TableCell>
-                            <TableCell className="text-right font-mono text-xs">{t.insertQueueLen.toLocaleString()}</TableCell>
-                            <TableCell className="text-right font-mono text-xs">{t.gcQueueLen.toLocaleString()}</TableCell>
-                          </TableRow>
-                        ))}
-                      </TableBody>
-                    </Table>
+                {!selectedStats ? (
+                  <div className="text-sm text-muted-foreground">
+                    {selectedErr
+                      ? `Failed to query node statistics: ${selectedErr}`
+                      : "Statistics unavailable for this node."}
                   </div>
                 ) : (
-                  <pre className="text-xs font-mono bg-muted p-3 rounded overflow-x-auto whitespace-pre-wrap">
-                    {selectedStats.freeform}
-                  </pre>
+                  <>
+                    {(bm || effectiveResyncLen !== null) && (
+                      <div className="grid grid-cols-3 gap-3">
+                        <div className="rounded-md border p-3">
+                          <div className="text-xs text-muted-foreground">RC Entries (Blocks)</div>
+                          <div className="text-xl font-bold">
+                            {bm ? bm.rcEntries.toLocaleString() : "—"}
+                          </div>
+                        </div>
+                        <div className="rounded-md border p-3">
+                          <div className="text-xs text-muted-foreground">Resync Queue</div>
+                          <div className="text-xl font-bold">
+                            {effectiveResyncLen !== null ? effectiveResyncLen.toLocaleString() : "—"}
+                          </div>
+                        </div>
+                        <div className="rounded-md border p-3">
+                          <div className="text-xs text-muted-foreground">Resync Errors</div>
+                          <div className={`text-xl font-bold ${bm && bm.resyncErrors > 0 ? "text-destructive" : ""}`}>
+                            {bm ? bm.resyncErrors.toLocaleString() : "—"}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {tables && tables.length > 0 ? (
+                      <div className="rounded-md border">
+                        <Table>
+                          <TableHeader>
+                            <TableRow>
+                              <TableHead>Table</TableHead>
+                              <TableHead className="text-right">Items</TableHead>
+                              <TableHead className="text-right">Merkle Items</TableHead>
+                              <TableHead className="text-right">Merkle Queue</TableHead>
+                              <TableHead className="text-right">Insert Queue</TableHead>
+                              <TableHead className="text-right">GC Queue</TableHead>
+                            </TableRow>
+                          </TableHeader>
+                          <TableBody>
+                            {tables.map((t) => (
+                              <TableRow key={t.tableName}>
+                                <TableCell className="font-mono text-xs">{t.tableName}</TableCell>
+                                <TableCell className="text-right font-mono text-xs">{t.items.toLocaleString()}</TableCell>
+                                <TableCell className="text-right font-mono text-xs">{t.merkleItems.toLocaleString()}</TableCell>
+                                <TableCell className="text-right font-mono text-xs">{t.merkleQueueLen.toLocaleString()}</TableCell>
+                                <TableCell className="text-right font-mono text-xs">{t.insertQueueLen.toLocaleString()}</TableCell>
+                                <TableCell className="text-right font-mono text-xs">{t.gcQueueLen.toLocaleString()}</TableCell>
+                              </TableRow>
+                            ))}
+                          </TableBody>
+                        </Table>
+                      </div>
+                    ) : (
+                      <pre className="text-xs font-mono bg-muted p-3 rounded overflow-x-auto whitespace-pre-wrap">
+                        {selectedStats.freeform}
+                      </pre>
+                    )}
+                  </>
                 )}
               </div>
             )
