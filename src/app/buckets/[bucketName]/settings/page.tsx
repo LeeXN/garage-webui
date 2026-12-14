@@ -1,6 +1,6 @@
 "use client"
 
-import { useBucketInfo, useUpdateBucket, useAddBucketAlias, useRemoveBucketAlias, useAllowBucketKey, useDenyBucketKey, useKeys } from "@/hooks/use-garage"
+import { useBucketInfo, useClusterStatus, useUpdateBucket, useAddBucketAlias, useRemoveBucketAlias, useAllowBucketKey, useDenyBucketKey, useKeys } from "@/hooks/use-garage"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
@@ -17,6 +17,7 @@ import { BucketCorsSettings } from "@/components/bucket-cors-settings"
 import { AdminBucketCorsCard } from "@/components/admin-bucket-cors-card"
 import { AdminBucketLifecycleCard } from "@/components/admin-bucket-lifecycle-card"
 import { AdminBucketWebsiteCard } from "@/components/admin-bucket-website-card"
+import { detectGarageAdminCapabilities } from "@/lib/garage-v23"
 
 export default function BucketSettingsPage() {
   const { mode, s3Credentials } = useAuth()
@@ -132,6 +133,7 @@ function S3BucketSettings({ bucketName, s3Credentials }: { bucketName: string, s
 
 function AdminBucketSettings({ bucketIdOrAlias }: { bucketIdOrAlias: string }) {
   const { data: bucket, isLoading } = useBucketInfo(bucketIdOrAlias)
+  const { data: clusterStatus } = useClusterStatus()
   const updateBucket = useUpdateBucket()
   const addAlias = useAddBucketAlias()
   const removeAlias = useRemoveBucketAlias()
@@ -161,7 +163,6 @@ function AdminBucketSettings({ bucketIdOrAlias }: { bucketIdOrAlias: string }) {
   }
 
   const [newAlias, setNewAlias] = useState("")
-  const [showLegacyS3Cors, setShowLegacyS3Cors] = useState(false)
   
   // Quotas state
   const [maxSizeValue, setMaxSizeValue] = useState<string>("")
@@ -169,6 +170,11 @@ function AdminBucketSettings({ bucketIdOrAlias }: { bucketIdOrAlias: string }) {
 
   if (isLoading) return <div>Loading...</div>
   if (!bucket) return <div>Bucket not found</div>
+
+  const capabilities = detectGarageAdminCapabilities({
+    bucket,
+    garageVersions: clusterStatus?.nodes.map((n) => n.garageVersion),
+  })
 
   const handleUpdateQuotas = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -248,7 +254,10 @@ function AdminBucketSettings({ bucketIdOrAlias }: { bucketIdOrAlias: string }) {
       
       <div className="grid gap-6 md:grid-cols-2">
         <div className="space-y-6">
-            <AdminBucketWebsiteCard bucket={bucket} />
+            <AdminBucketWebsiteCard
+              bucket={bucket}
+              supportsRoutingRules={capabilities.supportsWebsiteRoutingRules}
+            />
 
             <Card>
               <CardHeader>
@@ -300,30 +309,23 @@ function AdminBucketSettings({ bucketIdOrAlias }: { bucketIdOrAlias: string }) {
         </div>
 
         <div className="space-y-6">
-            <AdminBucketCorsCard bucket={bucket} />
-
-            <div className="space-y-2">
-              <Button
-                variant="ghost"
-                size="sm"
-                className="text-xs text-muted-foreground px-0"
-                onClick={() => setShowLegacyS3Cors((prev) => !prev)}
-              >
-                {showLegacyS3Cors ? "Hide" : "Show"} Legacy S3-Key CORS Configuration (Garage v2.1 / v2.2 fallback)
-              </Button>
-              {showLegacyS3Cors && (
-                <BucketCorsSettings
-                  bucketName={bucket.globalAliases?.[0] || bucket.id}
-                  initialS3Config={s3Config}
-                  onConfigChange={handleS3ConfigChange}
-                  keyName={keyName}
-                />
-              )}
-            </div>
+            {capabilities.supportsAdminCors ? (
+              <AdminBucketCorsCard bucket={bucket} />
+            ) : (
+              <BucketCorsSettings
+                bucketName={bucket.globalAliases?.[0] || bucket.id}
+                initialS3Config={s3Config}
+                onConfigChange={handleS3ConfigChange}
+                keyName={keyName}
+              />
+            )}
         </div>
       </div>
 
-      <AdminBucketLifecycleCard bucket={bucket} />
+      <AdminBucketLifecycleCard
+        bucket={bucket}
+        supported={capabilities.supportsAdminLifecycle}
+      />
 
       <Card>
         <CardHeader>

@@ -173,13 +173,23 @@ export default function Dashboard() {
             <Box className="h-4 w-4 text-muted-foreground" />
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold">{health?.bucketCount ?? 0}</div>
+            <div className="text-2xl font-bold">
+              {typeof health?.bucketCount === "number" ? health.bucketCount.toLocaleString() : "—"}
+            </div>
             <p className="text-xs text-muted-foreground">
-              {(health?.items ?? 0).toLocaleString()} objects
-              {typeof health?.totalObjectBytes === "number"
-                ? ` · ${formatBytes(health.totalObjectBytes)}`
-                : ""}
+              {typeof health?.items === "number"
+                ? `${health.items.toLocaleString()} objects${
+                    typeof health?.totalObjectBytes === "number"
+                      ? ` · ${formatBytes(health.totalObjectBytes)}`
+                      : ""
+                  }`
+                : "Stats unavailable"}
             </p>
+            {health?.statsStale && (
+              <p className="text-[10px] text-amber-600 dark:text-amber-400 mt-1">
+                Cluster statistics temporarily unavailable{typeof health.bucketCount === "number" ? " (showing cached)" : ""}
+              </p>
+            )}
           </CardContent>
         </Card>
         <Card>

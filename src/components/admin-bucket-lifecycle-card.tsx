@@ -2,9 +2,15 @@
 
 import { useState } from "react"
 import { toast } from "sonner"
-import { Clock, Plus, Trash2 } from "lucide-react"
+import { AlertTriangle, Clock, Plus, Trash2 } from "lucide-react"
 import { useUpdateBucket, type BucketInfo, type LifecycleRule } from "@/hooks/use-garage"
-import { describeLifecycleFilter, normalizeLifecycleRuleInput } from "@/lib/garage-v23"
+import {
+  describeLifecycleFilter,
+  isAllObjectsLifecycleFilter,
+  isEnabledExpirationLifecycleRule,
+  lifecycleRulesEqual,
+  normalizeLifecycleRuleInput,
+} from "@/lib/garage-v23"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
@@ -23,15 +29,26 @@ import {
 
 interface AdminBucketLifecycleCardProps {
   bucket: BucketInfo
+  supported?: boolean
 }
 
-export function AdminBucketLifecycleCard({ bucket }: AdminBucketLifecycleCardProps) {
+interface PendingExpirationConfirm {
+  rule: LifecycleRule
+  nextRules: LifecycleRule[]
+  successMessage: string
+  closeAddDialogOnSuccess: boolean
+}
+
+export function AdminBucketLifecycleCard({
+  bucket,
+  supported = true,
+}: AdminBucketLifecycleCardProps) {
   const updateBucket = useUpdateBucket()
   const [isAddOpen, setIsAddOpen] = useState(false)
 
-  // Add Rule dialog state
+  // Add Rule dialog state — default to DISABLED to prevent accidental whole-bucket deletion
   const [ruleId, setRuleId] = useState("")
-  const [enabled, setEnabled] = useState(true)
+  const [enabled, setEnabled] = useState(false)
   const [prefix, setPrefix] = useState("")
   const [sizeGt, setSizeGt] = useState("")
   const [sizeLt, setSizeLt] = useState("")
@@ -39,7 +56,23 @@ export function AdminBucketLifecycleCard({ bucket }: AdminBucketLifecycleCardPro
   const [expirationDate, setExpirationDate] = useState("")
   const [abortMpuDays, setAbortMpuDays] = useState("")
 
+  // Dangerous expiration confirmation dialog state (P1-1)
+  const [pendingConfirm, setPendingConfirm] = useState<PendingExpirationConfirm | null>(null)
+  const [confirmChecked, setConfirmChecked] = useState(false)
+
   const rules: LifecycleRule[] = Array.isArray(bucket.lifecycleRules) ? bucket.lifecycleRules : []
+  const bucketLabel = bucket.globalAliases?.[0] || bucket.id
+
+  const resetAddForm = () => {
+    setRuleId("")
+    setEnabled(false)
+    setPrefix("")
+    setSizeGt("")
+    setSizeLt("")
+    setExpirationDays("")
+    setExpirationDate("")
+    setAbortMpuDays("")
+  }
 
   const saveRules = async (nextRules: LifecycleRule[], message: string): Promise<boolean> => {
     try {
@@ -47,12 +80,9 @@ export function AdminBucketLifecycleCard({ bucket }: AdminBucketLifecycleCardPro
         id: bucket.id,
         lifecycleRules: nextRules,
       })
-      if (
-        nextRules.length > 0 &&
-        (!Array.isArray(updated?.lifecycleRules) || updated.lifecycleRules.length < nextRules.length)
-      ) {
+      if (!lifecycleRulesEqual(updated?.lifecycleRules, nextRules)) {
         toast.error(
-          "Garage did not persist Lifecycle rules via Admin API (requires Garage v2.3.0+)."
+          "Garage did not apply the requested Lifecycle rule changes (verify Garage v2.3.0+ support and refresh)."
         )
         return false
       }
@@ -66,9 +96,25 @@ export function AdminBucketLifecycleCard({ bucket }: AdminBucketLifecycleCardPro
   }
 
   const handleToggleRule = async (index: number, nextEnabled: boolean) => {
-    const nextRules = rules.map((r, i) =>
-      i === index ? { ...r, Status: nextEnabled ? "Enabled" : "Disabled" } : r
-    )
+    const targetRule = rules[index]
+    if (!targetRule) return
+    const updatedRule: LifecycleRule = {
+      ...targetRule,
+      Status: nextEnabled ? "Enabled" : "Disabled",
+    }
+    const nextRules = rules.map((r, i) => (i === index ? updatedRule : r))
+
+    if (nextEnabled && isEnabledExpirationLifecycleRule(updatedRule)) {
+      setConfirmChecked(false)
+      setPendingConfirm({
+        rule: updatedRule,
+        nextRules,
+        successMessage: "Lifecycle rule enabled",
+        closeAddDialogOnSuccess: false,
+      })
+      return
+    }
+
     await saveRules(nextRules, `Lifecycle rule ${nextEnabled ? "enabled" : "disabled"}`)
   }
 
@@ -89,21 +135,50 @@ export function AdminBucketLifecycleCard({ bucket }: AdminBucketLifecycleCardPro
         expirationDate,
         abortIncompleteMpuDays: abortMpuDays.trim() === "" ? null : Number(abortMpuDays),
       })
-      const ok = await saveRules([...rules, rule], "Lifecycle rule added")
+      const nextRules = [...rules, rule]
+
+      if (isEnabledExpirationLifecycleRule(rule)) {
+        setConfirmChecked(false)
+        setPendingConfirm({
+          rule,
+          nextRules,
+          successMessage: "Lifecycle rule added and enabled",
+          closeAddDialogOnSuccess: true,
+        })
+        return
+      }
+
+      const ok = await saveRules(nextRules, "Lifecycle rule added (disabled)")
       if (!ok) return
       setIsAddOpen(false)
-      setRuleId("")
-      setEnabled(true)
-      setPrefix("")
-      setSizeGt("")
-      setSizeLt("")
-      setExpirationDays("")
-      setExpirationDate("")
-      setAbortMpuDays("")
+      resetAddForm()
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : "Invalid lifecycle rule"
       toast.error(msg)
     }
+  }
+
+  const handleConfirmDangerousEnable = async () => {
+    if (!pendingConfirm || !confirmChecked) return
+    const { nextRules, successMessage, closeAddDialogOnSuccess } = pendingConfirm
+    const ok = await saveRules(nextRules, successMessage)
+    if (!ok) return
+    setPendingConfirm(null)
+    setConfirmChecked(false)
+    if (closeAddDialogOnSuccess) {
+      setIsAddOpen(false)
+      resetAddForm()
+    }
+  }
+
+  const formatExpiration = (rule: LifecycleRule): string => {
+    if (typeof rule.Expiration?.Days === "number") {
+      return `${rule.Expiration.Days} day(s)`
+    }
+    if (rule.Expiration?.Date) {
+      return `${rule.Expiration.Date.slice(0, 10)} (UTC)`
+    }
+    return "-"
   }
 
   return (
@@ -118,12 +193,18 @@ export function AdminBucketLifecycleCard({ bucket }: AdminBucketLifecycleCardPro
             Automatically expire old objects or abort incomplete multipart uploads.
           </CardDescription>
         </div>
-        <Button size="sm" variant="outline" onClick={() => setIsAddOpen(true)} disabled={updateBucket.isPending}>
-          <Plus className="w-3.5 h-3.5 mr-1" /> Add Rule
-        </Button>
+        {supported && (
+          <Button size="sm" variant="outline" onClick={() => setIsAddOpen(true)} disabled={updateBucket.isPending}>
+            <Plus className="w-3.5 h-3.5 mr-1" /> Add Rule
+          </Button>
+        )}
       </CardHeader>
       <CardContent>
-        {rules.length === 0 ? (
+        {!supported ? (
+          <div className="text-sm text-muted-foreground py-4 px-3 border rounded-md bg-muted/30">
+            Admin API Lifecycle Rules management requires <strong>Garage v2.3.0 or newer</strong>. Upgrade your Garage cluster to manage lifecycle policies from the Admin UI.
+          </div>
+        ) : rules.length === 0 ? (
           <div className="text-sm text-muted-foreground py-4 text-center border rounded-md bg-muted/30">
             No lifecycle rules configured for this bucket.
           </div>
@@ -143,17 +224,20 @@ export function AdminBucketLifecycleCard({ bucket }: AdminBucketLifecycleCardPro
               <TableBody>
                 {rules.map((rule, idx) => {
                   const isEnabled = rule.Status === "Enabled"
+                  const isWholeBucket = isAllObjectsLifecycleFilter(rule.Filter)
                   return (
                     <TableRow key={`${rule.ID || "lc"}-${idx}`}>
                       <TableCell className="font-mono text-xs">{rule.ID || `rule-${idx + 1}`}</TableCell>
-                      <TableCell className="text-xs">{describeLifecycleFilter(rule.Filter)}</TableCell>
                       <TableCell className="text-xs">
-                        {typeof rule.Expiration?.Days === "number"
-                          ? `${rule.Expiration.Days} day(s)`
-                          : rule.Expiration?.Date
-                            ? rule.Expiration.Date.slice(0, 10)
-                            : "-"}
+                        {isWholeBucket ? (
+                          <Badge variant="outline" className="text-[10px] border-amber-500/60 text-amber-700 dark:text-amber-400">
+                            All objects
+                          </Badge>
+                        ) : (
+                          describeLifecycleFilter(rule.Filter)
+                        )}
                       </TableCell>
+                      <TableCell className="text-xs">{formatExpiration(rule)}</TableCell>
                       <TableCell className="text-xs">
                         {typeof rule.AbortIncompleteMultipartUpload?.DaysAfterInitiation === "number"
                           ? `${rule.AbortIncompleteMultipartUpload.DaysAfterInitiation} day(s)`
@@ -191,12 +275,17 @@ export function AdminBucketLifecycleCard({ bucket }: AdminBucketLifecycleCardPro
             <DialogHeader>
               <DialogTitle>Add Lifecycle Rule</DialogTitle>
               <DialogDescription>
-                Configure automatic object expiration or multipart upload cleanup.
+                New rules start disabled by default. Enabling an object expiration rule will permanently delete matching existing and future objects.
               </DialogDescription>
             </DialogHeader>
             <div className="grid gap-3 py-2">
               <div className="flex items-center justify-between">
-                <Label htmlFor="lc-enabled">Rule Enabled</Label>
+                <div>
+                  <Label htmlFor="lc-enabled">Enable Immediately</Label>
+                  <p className="text-[11px] text-muted-foreground">
+                    Recommended: keep disabled first to review the filter scope.
+                  </p>
+                </div>
                 <Switch id="lc-enabled" checked={enabled} onCheckedChange={setEnabled} />
               </div>
               <div className="grid gap-1.5">
@@ -209,7 +298,7 @@ export function AdminBucketLifecycleCard({ bucket }: AdminBucketLifecycleCardPro
                 />
               </div>
               <div className="grid gap-1.5">
-                <Label htmlFor="lc-prefix">Key Prefix Filter (optional, blank = all objects)</Label>
+                <Label htmlFor="lc-prefix">Key Prefix Filter (optional — blank applies to ALL objects)</Label>
                 <Input
                   id="lc-prefix"
                   value={prefix}
@@ -277,7 +366,96 @@ export function AdminBucketLifecycleCard({ bucket }: AdminBucketLifecycleCardPro
             </div>
             <DialogFooter>
               <Button variant="outline" onClick={() => setIsAddOpen(false)}>Cancel</Button>
-              <Button onClick={handleAddRule} disabled={updateBucket.isPending}>Add Rule</Button>
+              <Button onClick={handleAddRule} disabled={updateBucket.isPending}>
+                {enabled ? "Review & Add Rule" : "Add Disabled Rule"}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+
+        <Dialog
+          open={!!pendingConfirm}
+          onOpenChange={(open) => {
+            if (!open) {
+              setPendingConfirm(null)
+              setConfirmChecked(false)
+            }
+          }}
+        >
+          <DialogContent className="sm:max-w-[480px]">
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2 text-destructive">
+                <AlertTriangle className="w-5 h-5" /> Enable Object Expiration
+              </DialogTitle>
+              <DialogDescription>
+                This rule will automatically delete existing and future objects that match the expiration condition.
+              </DialogDescription>
+            </DialogHeader>
+            {pendingConfirm && (
+              <div className="space-y-4 py-2 text-sm">
+                <div className="rounded-md border p-3 bg-muted/40 space-y-2">
+                  <div className="flex justify-between gap-4">
+                    <span className="text-muted-foreground">Bucket</span>
+                    <span className="font-mono font-medium truncate">{bucketLabel}</span>
+                  </div>
+                  <div className="flex justify-between gap-4">
+                    <span className="text-muted-foreground">Scope</span>
+                    <span
+                      className={
+                        isAllObjectsLifecycleFilter(pendingConfirm.rule.Filter)
+                          ? "font-semibold text-destructive"
+                          : "font-mono"
+                      }
+                    >
+                      {describeLifecycleFilter(pendingConfirm.rule.Filter)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-4">
+                    <span className="text-muted-foreground">Expiration</span>
+                    <span className="font-medium">{formatExpiration(pendingConfirm.rule)}</span>
+                  </div>
+                  <div className="flex justify-between gap-4">
+                    <span className="text-muted-foreground">Recovery</span>
+                    <span className="text-destructive font-medium">Permanent (no object versioning)</span>
+                  </div>
+                </div>
+
+                {isAllObjectsLifecycleFilter(pendingConfirm.rule.Filter) && (
+                  <div className="rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive">
+                    Warning: No prefix or size filter is set. Every object in bucket <strong>{bucketLabel}</strong> that meets the expiration condition will be deleted.
+                  </div>
+                )}
+
+                <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5 h-4 w-4 accent-destructive"
+                    checked={confirmChecked}
+                    onChange={(e) => setConfirmChecked(e.target.checked)}
+                  />
+                  <span className="text-xs leading-relaxed">
+                    I understand that matching existing and future objects may be permanently deleted and cannot be recovered.
+                  </span>
+                </label>
+              </div>
+            )}
+            <DialogFooter>
+              <Button
+                variant="outline"
+                onClick={() => {
+                  setPendingConfirm(null)
+                  setConfirmChecked(false)
+                }}
+              >
+                Cancel
+              </Button>
+              <Button
+                variant="destructive"
+                disabled={!confirmChecked || updateBucket.isPending}
+                onClick={handleConfirmDangerousEnable}
+              >
+                {updateBucket.isPending ? "Enabling..." : "Enable Lifecycle Rule"}
+              </Button>
             </DialogFooter>
           </DialogContent>
         </Dialog>

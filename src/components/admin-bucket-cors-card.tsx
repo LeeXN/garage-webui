@@ -6,6 +6,7 @@ import { Check, Plus, ShieldCheck, Trash2, X } from "lucide-react"
 import { useUpdateBucket, type BucketInfo, type CorsRule } from "@/hooks/use-garage"
 import {
   buildWebUploadCorsRule,
+  corsRulesEqual,
   normalizeCorsRuleInput,
   VALID_CORS_METHODS,
 } from "@/lib/garage-v23"
@@ -30,12 +31,13 @@ interface AdminBucketCorsCardProps {
 
 export function AdminBucketCorsCard({ bucket }: AdminBucketCorsCardProps) {
   const updateBucket = useUpdateBucket()
-  const [allowAllOrigins, setAllowAllOrigins] = useState(true)
+  // Default to current WebUI origin only; wildcard "*" requires explicit opt-in
+  const [allowAllOrigins, setAllowAllOrigins] = useState(false)
   const [isAddOpen, setIsAddOpen] = useState(false)
 
   // Custom rule dialog state
   const [ruleId, setRuleId] = useState("")
-  const [originsText, setOriginsText] = useState("*")
+  const [originsText, setOriginsText] = useState("")
   const [selectedMethods, setSelectedMethods] = useState<string[]>([...VALID_CORS_METHODS])
   const [headersText, setHeadersText] = useState("*")
   const [exposeHeadersText, setExposeHeadersText] = useState("ETag")
@@ -49,12 +51,9 @@ export function AdminBucketCorsCard({ bucket }: AdminBucketCorsCardProps) {
         id: bucket.id,
         corsRules: nextRules,
       })
-      if (
-        nextRules.length > 0 &&
-        (!Array.isArray(updated?.corsRules) || updated.corsRules.length < nextRules.length)
-      ) {
+      if (!corsRulesEqual(updated?.corsRules, nextRules)) {
         toast.error(
-          "Garage did not persist CORS rules via Admin API (requires Garage v2.3.0+). Use the Legacy S3-Key fallback below."
+          "Garage did not apply the requested CORS changes via Admin API (verify Garage v2.3.0+ support and refresh)."
         )
         return false
       }
@@ -105,7 +104,7 @@ export function AdminBucketCorsCard({ bucket }: AdminBucketCorsCardProps) {
       if (!ok) return
       setIsAddOpen(false)
       setRuleId("")
-      setOriginsText("*")
+      setOriginsText("")
       setSelectedMethods([...VALID_CORS_METHODS])
       setHeadersText("*")
       setExposeHeadersText("ETag")

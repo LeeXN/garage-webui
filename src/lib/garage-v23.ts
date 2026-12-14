@@ -1,4 +1,5 @@
 import type {
+  BucketInfo,
   CorsRule,
   LifecycleFilter,
   LifecycleRule,
@@ -275,4 +276,271 @@ export function describeLifecycleFilter(filter?: LifecycleFilter | null): string
   if (typeof f.ObjectSizeGreaterThan === "number") parts.push(`size > ${f.ObjectSizeGreaterThan} B`);
   if (typeof f.ObjectSizeLessThan === "number") parts.push(`size < ${f.ObjectSizeLessThan} B`);
   return parts.length > 0 ? parts.join(" & ") : "All objects";
+}
+
+export function isAllObjectsLifecycleFilter(filter?: LifecycleFilter | null): boolean {
+  if (!filter) return true;
+  const f = filter.And ?? filter;
+  const hasPrefix = typeof f.Prefix === "string" && f.Prefix.length > 0;
+  const hasGt = typeof f.ObjectSizeGreaterThan === "number";
+  const hasLt = typeof f.ObjectSizeLessThan === "number";
+  return !hasPrefix && !hasGt && !hasLt;
+}
+
+export function isEnabledExpirationLifecycleRule(rule: LifecycleRule): boolean {
+  if (rule.Status !== "Enabled") return false;
+  if (!rule.Expiration) return false;
+  return (
+    typeof rule.Expiration.Days === "number" ||
+    (typeof rule.Expiration.Date === "string" && rule.Expiration.Date.trim().length > 0)
+  );
+}
+
+// --- Version & API Capability Detection (P2) ---
+
+export interface ParsedGarageVersion {
+  major: number;
+  minor: number;
+  patch: number;
+}
+
+export function parseGarageVersion(version?: string | null): ParsedGarageVersion | null {
+  if (!version) return null;
+  const match = String(version).trim().match(/^v?(\d+)\.(\d+)\.(\d+)/i);
+  if (!match) return null;
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+  };
+}
+
+export function isGarageVersionAtLeast(
+  version: string | null | undefined,
+  minMajor: number,
+  minMinor: number
+): boolean {
+  const parsed = parseGarageVersion(version);
+  if (!parsed) return false;
+  if (parsed.major !== minMajor) return parsed.major > minMajor;
+  return parsed.minor >= minMinor;
+}
+
+export interface GarageAdminCapabilities {
+  supportsAdminCors: boolean;
+  supportsAdminLifecycle: boolean;
+  supportsWebsiteRoutingRules: boolean;
+  supportsStructuredStats: boolean;
+  knownVersion: string | null;
+}
+
+/**
+ * Determines whether the connected Garage Admin API supports v2.3.0+ schema additions.
+ * Checks explicit bucket response keys first (most reliable for mixed-version clusters),
+ * then falls back to known Garage node versions.
+ */
+export function detectGarageAdminCapabilities(params: {
+  bucket?: BucketInfo | null;
+  garageVersions?: (string | null | undefined)[];
+}): GarageAdminCapabilities {
+  const knownVersions = (params.garageVersions || [])
+    .map((v) => (typeof v === "string" ? v.trim() : ""))
+    .filter((v) => parseGarageVersion(v) !== null);
+
+  const allNodesV23Plus =
+    knownVersions.length > 0 && knownVersions.every((v) => isGarageVersionAtLeast(v, 2, 3));
+
+  const bucketHasV23Fields =
+    params.bucket != null &&
+    ("corsRules" in params.bucket || "lifecycleRules" in params.bucket);
+
+  const supportsV23BucketAdmin = bucketHasV23Fields || allNodesV23Plus;
+
+  return {
+    supportsAdminCors: supportsV23BucketAdmin,
+    supportsAdminLifecycle: supportsV23BucketAdmin,
+    supportsWebsiteRoutingRules: supportsV23BucketAdmin,
+    supportsStructuredStats: allNodesV23Plus,
+    knownVersion: knownVersions[0] || null,
+  };
+}
+
+// --- Normalized Deep-Equality Verification Helpers (P1-4) ---
+
+function normStrList(list?: string[] | null): string[] {
+  if (!Array.isArray(list)) return [];
+  return list.map((s) => String(s));
+}
+
+function canonicalizeCorsRule(rule: CorsRule) {
+  return {
+    ID: rule.ID ? String(rule.ID) : null,
+    AllowedOrigin: normStrList(rule.AllowedOrigin),
+    AllowedMethod: normStrList(rule.AllowedMethod).map((m) => m.toUpperCase()),
+    AllowedHeader: normStrList(rule.AllowedHeader),
+    ExposeHeader: normStrList(rule.ExposeHeader),
+    MaxAgeSeconds: typeof rule.MaxAgeSeconds === "number" ? rule.MaxAgeSeconds : null,
+  };
+}
+
+export function corsRulesEqual(
+  actual: CorsRule[] | null | undefined,
+  expected: CorsRule[]
+): boolean {
+  const actualArr = Array.isArray(actual) ? actual : [];
+  if (actualArr.length !== expected.length) return false;
+  for (let i = 0; i < expected.length; i++) {
+    if (
+      JSON.stringify(canonicalizeCorsRule(actualArr[i])) !==
+      JSON.stringify(canonicalizeCorsRule(expected[i]))
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function canonicalizeLifecycleFilter(filter?: LifecycleFilter | null) {
+  if (!filter) {
+    return { Prefix: null, ObjectSizeGreaterThan: null, ObjectSizeLessThan: null };
+  }
+  const f = filter.And ?? filter;
+  return {
+    Prefix: typeof f.Prefix === "string" && f.Prefix.length > 0 ? f.Prefix : null,
+    ObjectSizeGreaterThan:
+      typeof f.ObjectSizeGreaterThan === "number" ? f.ObjectSizeGreaterThan : null,
+    ObjectSizeLessThan:
+      typeof f.ObjectSizeLessThan === "number" ? f.ObjectSizeLessThan : null,
+  };
+}
+
+function canonicalizeIsoDate(dateStr?: string | null): number | null {
+  if (!dateStr) return null;
+  const parsed = Date.parse(dateStr);
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
+function canonicalizeLifecycleRule(rule: LifecycleRule) {
+  return {
+    ID: rule.ID ? String(rule.ID) : null,
+    Status: String(rule.Status),
+    Filter: canonicalizeLifecycleFilter(rule.Filter),
+    Expiration: rule.Expiration
+      ? {
+          Days: typeof rule.Expiration.Days === "number" ? rule.Expiration.Days : null,
+          Date: canonicalizeIsoDate(rule.Expiration.Date),
+        }
+      : null,
+    AbortIncompleteMultipartUpload: rule.AbortIncompleteMultipartUpload
+      ? {
+          DaysAfterInitiation: Number(rule.AbortIncompleteMultipartUpload.DaysAfterInitiation),
+        }
+      : null,
+  };
+}
+
+export function lifecycleRulesEqual(
+  actual: LifecycleRule[] | null | undefined,
+  expected: LifecycleRule[]
+): boolean {
+  const actualArr = Array.isArray(actual) ? actual : [];
+  if (actualArr.length !== expected.length) return false;
+  for (let i = 0; i < expected.length; i++) {
+    if (
+      JSON.stringify(canonicalizeLifecycleRule(actualArr[i])) !==
+      JSON.stringify(canonicalizeLifecycleRule(expected[i]))
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function canonicalizeWebsiteRoutingRule(rule: WebsiteRoutingRule) {
+  const condPrefix = rule.Condition?.KeyPrefixEquals || null;
+  const condErr =
+    typeof rule.Condition?.HttpErrorCodeReturnedEquals === "number"
+      ? rule.Condition.HttpErrorCodeReturnedEquals
+      : null;
+  return {
+    Condition: condPrefix || condErr !== null ? { KeyPrefixEquals: condPrefix, HttpErrorCodeReturnedEquals: condErr } : null,
+    Redirect: {
+      HostName: rule.Redirect?.HostName || null,
+      Protocol: rule.Redirect?.Protocol ? rule.Redirect.Protocol.toLowerCase() : null,
+      ReplaceKeyPrefixWith: rule.Redirect?.ReplaceKeyPrefixWith || null,
+      ReplaceKeyWith: rule.Redirect?.ReplaceKeyWith || null,
+      HttpRedirectCode:
+        typeof rule.Redirect?.HttpRedirectCode === "number" ? rule.Redirect.HttpRedirectCode : null,
+    },
+  };
+}
+
+export function websiteRoutingRulesEqual(
+  actual: WebsiteRoutingRule[] | null | undefined,
+  expected: WebsiteRoutingRule[]
+): boolean {
+  const actualArr = Array.isArray(actual) ? actual : [];
+  if (actualArr.length !== expected.length) return false;
+  for (let i = 0; i < expected.length; i++) {
+    if (
+      JSON.stringify(canonicalizeWebsiteRoutingRule(actualArr[i])) !==
+      JSON.stringify(canonicalizeWebsiteRoutingRule(expected[i]))
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// --- S3 CORS Non-Destructive Merge Helper (P1-2) ---
+
+export interface S3CorsRuleLike {
+  ID?: string;
+  AllowedHeaders?: string[];
+  AllowedMethods: string[];
+  AllowedOrigins: string[];
+  ExposeHeaders?: string[];
+  MaxAgeSeconds?: number;
+}
+
+function isLegacyWebUploadS3CorsRule(rule: Partial<S3CorsRuleLike>): boolean {
+  if (rule.ID === "webui-upload") return true;
+  if (rule.ID) return false;
+  const methods = (rule.AllowedMethods || []).map((m) => m.toUpperCase()).sort().join(",");
+  const expectedMethods = [...VALID_CORS_METHODS].sort().join(",");
+  const headers = (rule.AllowedHeaders || []).join(",");
+  const expose = (rule.ExposeHeaders || []).join(",");
+  return (
+    methods === expectedMethods &&
+    headers === "*" &&
+    expose === "ETag" &&
+    rule.MaxAgeSeconds === 3000
+  );
+}
+
+/**
+ * Merges the WebUI upload CORS rule into existing S3 CORS rules without overwriting
+ * unrelated application rules.
+ */
+export function mergeS3WebUploadCorsRules(
+  existingRules: Partial<S3CorsRuleLike>[] | null | undefined,
+  origins: string[]
+): S3CorsRuleLike[] {
+  const cleanedOrigins = origins.map((o) => o.trim()).filter(Boolean);
+  const preserved: S3CorsRuleLike[] = (Array.isArray(existingRules) ? existingRules : [])
+    .filter((r) => !isLegacyWebUploadS3CorsRule(r))
+    .map((r) => ({
+      ...r,
+      AllowedMethods: Array.isArray(r.AllowedMethods) ? r.AllowedMethods : [],
+      AllowedOrigins: Array.isArray(r.AllowedOrigins) ? r.AllowedOrigins : [],
+    }));
+  const webUploadRule: S3CorsRuleLike = {
+    ID: "webui-upload",
+    AllowedHeaders: ["*"],
+    AllowedMethods: [...VALID_CORS_METHODS],
+    AllowedOrigins: cleanedOrigins.length > 0 ? cleanedOrigins : ["*"],
+    ExposeHeaders: ["ETag"],
+    MaxAgeSeconds: 3000,
+  };
+  return [...preserved, webUploadRule];
 }

@@ -2,6 +2,7 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { garageFetch, garageFetchText } from "@/lib/api-client";
 import { useState, useEffect } from "react";
 import { useAuth } from "@/lib/auth-context";
+import { isGarageVersionAtLeast } from "@/lib/garage-v23";
 
 function useGarageToken() {
   const { adminToken } = useAuth();
@@ -39,13 +40,14 @@ export interface HealthStatus {
   connectedNodes: number;
   storageUsed: number;
   partitions: number;
-  items: number;
-  bucketCount: number;
+  items: number | null;
+  bucketCount: number | null;
   totalObjectBytes?: number | null;
   dataAvail?: number | null;
   metadataAvail?: number | null;
   incompleteAvailInfo?: boolean | null;
-  statsSource?: "v2.3" | "fallback";
+  statsSource?: "v2.3" | "fallback" | "unavailable";
+  statsStale?: boolean;
 }
 
 export interface ClusterStatistics {
@@ -176,23 +178,27 @@ export function useClusterStatus(refetchInterval: number = 0) {
 
 export function useClusterHealth(refetchInterval: number = 0) {
   const token = useGarageToken();
+  const queryClient = useQueryClient();
   return useQuery<HealthStatus>({
     queryKey: ["health"],
     queryFn: async () => {
+      const previous = queryClient.getQueryData<HealthStatus>(["health"]);
       let connectedNodes = 0;
       let knownNodes = 0;
       let storageUsed = 0;
-      let items = 0;
+      let items: number | null = null;
       let partitions = 0;
-      let bucketCount = 0;
+      let bucketCount: number | null = null;
       let totalObjectBytes: number | null = null;
       let dataAvail: number | null = null;
       let metadataAvail: number | null = null;
       let incompleteAvailInfo: boolean | null = null;
-      let statsSource: "v2.3" | "fallback" = "fallback";
+      let statsSource: "v2.3" | "fallback" | "unavailable" = "unavailable";
+      let statsStale = false;
       let status: "healthy" | "degraded" | "unavailable" = "unavailable";
 
       try {
+          let statsFailed = false;
           // 1. Fetch Cluster Status, Layout, and Garage v2.3+ structured Cluster Statistics in parallel
           const [statusRes, layoutRes, statsRes] = await Promise.all([
             garageFetch<any>("/v2/GetClusterStatus"),
@@ -201,6 +207,7 @@ export function useClusterHealth(refetchInterval: number = 0) {
               return null;
             }),
             garageFetch<ClusterStatistics>("/v2/GetClusterStatistics").catch((statsErr) => {
+              statsFailed = true;
               console.warn("Failed to fetch cluster statistics:", statsErr);
               return null;
             }),
@@ -216,26 +223,51 @@ export function useClusterHealth(refetchInterval: number = 0) {
               partitions = layoutRes.roles.reduce((acc, role) => acc + (role.storedPartitions || 0), 0);
           }
 
-          // 2. Use Garage v2.3+ structured cluster statistics in O(1) when available (avoids N+1 GetBucketInfo loop)
+          const isV23PlusCluster = statusRes.nodes.some((n: any) =>
+            isGarageVersionAtLeast(n?.garageVersion, 2, 3)
+          );
+
+          // 2. Use Garage v2.3+ structured cluster statistics when available
           const hasStructuredStats =
             statsRes != null &&
-            typeof statsRes.bucketCount === "number" &&
-            typeof statsRes.totalObjectCount === "number";
+            (typeof statsRes.bucketCount === "number" ||
+              typeof statsRes.totalObjectCount === "number" ||
+              typeof statsRes.dataAvail === "number" ||
+              typeof statsRes.metadataAvail === "number");
 
           if (hasStructuredStats && statsRes) {
-            bucketCount = statsRes.bucketCount as number;
-            items = statsRes.totalObjectCount as number;
-            storageUsed = typeof statsRes.totalObjectBytes === "number" ? statsRes.totalObjectBytes : 0;
-            totalObjectBytes = typeof statsRes.totalObjectBytes === "number" ? statsRes.totalObjectBytes : null;
+            bucketCount = typeof statsRes.bucketCount === "number" ? statsRes.bucketCount : null;
+            items = typeof statsRes.totalObjectCount === "number" ? statsRes.totalObjectCount : null;
+            totalObjectBytes =
+              typeof statsRes.totalObjectBytes === "number" ? statsRes.totalObjectBytes : null;
+            storageUsed = totalObjectBytes ?? 0;
             dataAvail = typeof statsRes.dataAvail === "number" ? statsRes.dataAvail : null;
-            metadataAvail = typeof statsRes.metadataAvail === "number" ? statsRes.metadataAvail : null;
-            incompleteAvailInfo = typeof statsRes.incompleteAvailInfo === "boolean" ? statsRes.incompleteAvailInfo : null;
+            metadataAvail =
+              typeof statsRes.metadataAvail === "number" ? statsRes.metadataAvail : null;
+            incompleteAvailInfo =
+              typeof statsRes.incompleteAvailInfo === "boolean"
+                ? statsRes.incompleteAvailInfo
+                : null;
             statsSource = "v2.3";
+          } else if (statsFailed && isV23PlusCluster) {
+            // Do NOT fall back to N+1 ListBuckets + GetBucketInfo storm when a v2.3+ cluster's
+            // GetClusterStatistics fails under load; preserve last known stats and mark stale.
+            statsStale = true;
+            statsSource = previous?.statsSource || "unavailable";
+            bucketCount = previous?.bucketCount ?? null;
+            items = previous?.items ?? null;
+            totalObjectBytes = previous?.totalObjectBytes ?? null;
+            storageUsed = previous?.storageUsed ?? 0;
+            dataAvail = previous?.dataAvail ?? null;
+            metadataAvail = previous?.metadataAvail ?? null;
+            incompleteAvailInfo = true;
           } else {
-            // Fallback for Garage v2.1.x / v2.2.x without structured GetClusterStatistics fields
+            // Legacy Garage v2.1.x / v2.2.x without structured GetClusterStatistics fields
             try {
               const buckets = await garageFetch<any[]>("/v2/ListBuckets");
               bucketCount = buckets.length;
+              let accBytes = 0;
+              let accItems = 0;
               
               const chunks = [];
               const chunkSize = 5;
@@ -247,22 +279,27 @@ export function useClusterHealth(refetchInterval: number = 0) {
                   await Promise.all(chunk.map(async (b: any) => {
                       try {
                           const info = await garageFetch<any>(`/v2/GetBucketInfo?id=${b.id}`);
-                          storageUsed += (info.bytes || 0);
-                          items += (info.objects || 0);
+                          accBytes += (info.bytes || 0);
+                          accItems += (info.objects || 0);
                       } catch (err) {
                           console.warn(`Failed to fetch info for bucket ${b.id}`, err);
                       }
                   }));
               }
-              totalObjectBytes = storageUsed;
+              storageUsed = accBytes;
+              items = accItems;
+              totalObjectBytes = accBytes;
+              statsSource = "fallback";
             } catch (bucketErr) {
               console.error("Failed to fetch buckets for stats:", bucketErr);
+              statsStale = true;
             }
           }
 
       } catch (e) {
         console.error("Failed to fetch cluster health via API:", e);
         status = "unavailable";
+        statsStale = true;
       }
 
       return {
@@ -278,6 +315,7 @@ export function useClusterHealth(refetchInterval: number = 0) {
         metadataAvail,
         incompleteAvailInfo,
         statsSource,
+        statsStale,
       };
     },
     refetchInterval,
@@ -505,9 +543,18 @@ export function useUpdateBucket() {
         body: JSON.stringify(body),
       });
     },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["bucket"] });
-      queryClient.invalidateQueries({ queryKey: ["buckets"] });
+    onSuccess: async (updated) => {
+      if (updated && updated.id) {
+        queryClient.setQueriesData<BucketInfo>(
+          { queryKey: ["bucket"] },
+          (prev) => (prev && prev.id === updated.id ? updated : prev)
+        );
+      }
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["bucket"] }),
+        queryClient.invalidateQueries({ queryKey: ["buckets"] }),
+        queryClient.invalidateQueries({ queryKey: ["cors"] }),
+      ]);
     },
   });
 }
@@ -789,8 +836,12 @@ export function useConfigureCors() {
       }
       return res.json();
     },
-    onSuccess: (_, variables) => {
-      queryClient.invalidateQueries({ queryKey: ["cors", variables.bucket] });
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["cors"] }),
+        queryClient.invalidateQueries({ queryKey: ["bucket"] }),
+        queryClient.invalidateQueries({ queryKey: ["buckets"] }),
+      ]);
     },
   });
 }
