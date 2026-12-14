@@ -2,20 +2,25 @@
 
 A modern, feature-rich Web UI for [Garage S3](https://garagehq.deuxfleurs.fr/), built with Next.js.
 
-## Garage Version Compatibility & Branches
+## Garage Version Compatibility, Branches & Docker Tags
 
-Because Garage evolves its Admin API across minor and major releases, **`main` always tracks the latest supported Garage release**, while each Garage API generation is preserved on a dedicated maintenance branch (`garage-v*`) and release tags (`v<garage-version>-YYYYMMDD`):
+Because Garage evolves its Admin API across minor and major releases, **`main` (Docker tag `:latest`) always tracks the latest supported Garage release while maintaining runtime backward compatibility with Garage `v2.1.0 – v2.6.0`**. Previous Garage API generations are also preserved on dedicated maintenance branches (`garage-v*`), Git release tags (`v<garage-version>-YYYYMMDD`), and Docker Hub tags (`leex2019/garage-webui:<tag>`):
 
-| Garage Version | Recommended Branch | Release Tag(s) | Admin API & Feature Notes |
-|----------------|--------------------|----------------|---------------------------|
-| **v3.0.0-beta1** *(Latest supported — beta)* | `main` *(maintenance branch `garage-v3.0` created on release)* | *(pending pre-release)* | Unified `BucketWebsiteAccess` object (disabling website preserves documents & routing rules per Garage #1547, with beta1 `errorDocument` preservation workaround), Bucket Anonymous HTTP Read Access (`anonymousAccess.allowedOperations` scoped to Garage `v3.0.0-beta1`'s 6 read-only anonymous endpoints + `*`), Bucket Tags (`tags`; Admin API vs S3 10-tag limit noted), S3 Object Tagging (`Get/Put/DeleteObjectTagging`) with stale-snapshot protection, removal of deprecated `freeform` statistics & `LocalGetNodeInfoResponse.isUp`. Backward-compatible with `v2.1 – v2.6`. *(Prometheus note: Garage `v3.0+` prefixes metrics with `garage_`; WebUI proxies `/metrics` without parsing metric names.)* |
-| **v2.5.0 – v2.6.0** | `garage-v2.5` | `v2.6.0-20261214` | Garage `v2.6.0` has no Admin API schema changes vs `v2.5.0`; migrates Buckets & Keys pages to server-paginated `/v2/ListBucketsInfo` and `/v2/ListKeysInfo` (inclusive keyset pagination), surfaces `NodeResp.resyncQueueLen` and node `connectionParameters` (region, S3/K2V endpoints, addressing style). Note: Garage `v2.5.0+` restricts S3 BucketLifecycle calls to keys with `owner` permission. Backward-compatible with v2.1–v2.4. |
-| **v2.4.0 – v2.4.1** | `garage-v2.4` | `v2.4.1-20261214` | Garage `v2.4.1` has no Admin API changes vs `v2.4.0`; structured layout preview/apply computation statistics (`PreviewClusterLayoutChanges` / `ApplyClusterLayout`), staged role & parameter diff warnings, node `draining` status & `metadataPartition` disk usage, and zero-permission local-alias handling (#1498). |
-| **v2.3.x** | `garage-v2.3` | `v2.3.0-20261214` | Admin API CORS & Lifecycle rules (with expiration deletion confirmation), Website routing rules, structured `GetClusterStatistics`, structured `GetNodeStatistics` (block manager & table stats). |
-| **v2.1.x – v2.2.x** | `garage-v2.1` | `v2.1.0-20261214` | Garage `v2.2.0` has no Admin API v2 schema changes vs `v2.1.0`; includes recursive object search & optional SQLite FTS5 indexing. |
-| **v2.1.0** *(Legacy tag)* | `garage-v2.1` | `v2.1.0-20251211` | Initial Garage `v2.1.0` WebUI release (prior to recursive object search). |
+| Garage Version | Recommended Branch | Git Release Tag | Docker Hub Tag(s) | Admin API & Feature Notes |
+|----------------|--------------------|-----------------|-------------------|---------------------------|
+| **v3.0.0-beta1** *(Latest — pre-release)* | `main` *(no separate `garage-v3.0` branch until a newer breaking line)* | `v3.0.0-beta1-20261215` *(Pre-release)* | `latest`, `main`, `3.0.0-beta1-20261215` | Unified `BucketWebsiteAccess` object (disabling website preserves documents & routing rules per Garage #1547, with 4-path beta1 `errorDocument` verification), Bucket Anonymous HTTP Read Access (6 read-only endpoints + `*`, preserving CLI-configured inactive ops), Bucket Tags (Admin API vs S3 10-tag limit noted), S3 Object Tagging (`Get/Put/DeleteObjectTagging`) with stale-snapshot protection, removal of deprecated `freeform` statistics & `LocalGetNodeInfoResponse.isUp`. **Backward-compatible with `v2.1 – v2.6`.** *(Prometheus note: Garage `v3.0+` prefixes metrics with `garage_`; WebUI proxies `/metrics` without parsing metric names.)* |
+| **v2.5.0 – v2.6.0** *(Latest stable)* | `garage-v2.5` | `v2.6.0-20261214` | `2.6.0-20261214`, `garage-v2.5` | Garage `v2.6.0` has no Admin API schema changes vs `v2.5.0`; server-paginated `/v2/ListBucketsInfo` and `/v2/ListKeysInfo` (inclusive keyset pagination), `NodeResp.resyncQueueLen`, and node `connectionParameters` (region, S3/K2V endpoints, addressing style). Note: Garage `v2.5.0+` restricts S3 BucketLifecycle calls to keys with `owner` permission. Backward-compatible with `v2.1 – v2.4`. |
+| **v2.4.0 – v2.4.1** | `garage-v2.4` | `v2.4.1-20261214` | `2.4.1-20261214`, `garage-v2.4` | Garage `v2.4.1` has no Admin API changes vs `v2.4.0`; structured layout preview/apply computation statistics (`PreviewClusterLayoutChanges` / `ApplyClusterLayout`), staged role & parameter diff warnings, node `draining` status & `metadataPartition` disk usage, and zero-permission local-alias handling (#1498). |
+| **v2.3.x** | `garage-v2.3` | `v2.3.0-20261214` | `2.3.0-20261214`, `garage-v2.3` | Admin API CORS & Lifecycle rules (with expiration deletion confirmation), Website routing rules, structured `GetClusterStatistics`, structured `GetNodeStatistics` (block manager & table stats). |
+| **v2.1.x – v2.2.x** | `garage-v2.1` | `v2.1.0-20261214` | `2.1.0-20261214` | Garage `v2.2.0` has no Admin API v2 schema changes vs `v2.1.0`; includes recursive object search & optional SQLite FTS5 indexing. |
+| **v2.1.0** *(Legacy tag)* | `garage-v2.1` | `v2.1.0-20251211` | `2.1.0-20251211` | Initial Garage `v2.1.0` WebUI release (prior to recursive object search). |
 
-> Maintenance branches (`garage-v*`) receive essential bug fixes and security fixes without backporting newer Garage API features. If you run a pinned Garage version in production, checkout the matching `garage-v*` branch or pull the matching release tag.
+> **Backward Compatibility:** The current `main` / `:latest` build automatically detects the connected Garage node's version via `GetNodeInfo?node=self` (with response-shape fallback) and gracefully degrades newer features when connected to older Garage servers (`v2.1 – v2.6`):
+> - **`v2.1 – v2.2`**: Falls back cleanly from `GetClusterStatistics` / `ListBucketsInfo` / `ListKeysInfo` / Admin CORS & Lifecycle / Website Routing Rules / v3 features.
+> - **`v2.3 – v2.4`**: Uses structured statistics, Admin CORS/Lifecycle, Website Routing Rules, and v2.4 layout stats while falling back from `ListBucketsInfo` / `ListKeysInfo` and hiding v3-only controls.
+> - **`v2.5 – v2.6`**: Uses all v2.5/v2.6 Bulk APIs, resync queue & connection parameters, and cleanly reports `NotImplemented` if Object Tagging is opened.
+>
+> Maintenance branches (`garage-v*`) and pinned Docker tags (e.g. `leex2019/garage-webui:2.6.0-20261214`) are provided for production clusters that prefer a frozen, stable release without beta changes.
 
 
 ## Quick Start
@@ -77,10 +82,14 @@ The application can be configured using environment variables:
 | Variable | Description | Required |
 |----------|-------------|----------|
 | `GARAGE_ADMIN_TOKEN` | The admin token for your Garage instance. Required for Admin features and resolving physical bucket IDs for search indexing. | Yes (for Admin) |
+| `GARAGE_METRICS_TOKEN` | Optional bearer token used when proxying Garage's `/metrics` endpoint. | No |
 | `GARAGE_API_BASE_URL` | The URL of your Garage Admin API (e.g., `http://localhost:3903`). | Yes |
 | `S3_API_ENDPOINT` | The S3 API endpoint (e.g., `http://localhost:3900`). Used for S3 operations and endpoint allowlisting. | Yes |
+| `S3_API_REGION` | Default S3 region used by WebUI S3 clients and presigned URLs. | No (`garage`) |
+| `NEXT_PUBLIC_GARAGE_WEBSITE_DOMAIN` | Website root domain suffix displayed for bucket static website URLs. | No (`.web.garage.tld`) |
 | `ALLOWED_S3_ENDPOINTS` | Optional comma-separated list of additional trusted S3 endpoint origins allowed for proxy/API requests. | No |
 | `SHARE_ENCRYPTION_SECRET` | A secret string used to encrypt share tokens and sign search cursors. Should be a long, random string. | No (Defaults to dev secret) |
+| `SEARCH_CURSOR_SECRET` | Optional dedicated HMAC secret for signing search cursors and download refs (falls back to `SHARE_ENCRYPTION_SECRET`). | No |
 | `SEARCH_INDEX_ENABLED` | Set to `true` to enable optional per-bucket SQLite FTS5 search indexes. | No (`false`) |
 | `SEARCH_INDEX_DIR` | Persistent directory where per-bucket SQLite search indexes are stored. | No (`/data/search-index`) |
 | `SEARCH_INDEX_CONFIG_FILE` | Path to JSON config file specifying buckets and read-only keys for the background index worker. | No |
@@ -226,16 +235,5 @@ Edit node roles and configuration.
 
 ## Build Formats
 
-- **Docker Image**: Production-ready standalone image (approx. 100MB).
-- **Node.js**: Standard Next.js build (
-> garage-webui@0.1.0 build
-> next build
-
-   ▲ Next.js 16.0.8 (Turbopack)
-   - Experiments (use with caution):
-     · middlewareClientMaxBodySize: "5000mb"
-     · serverActions
-
-   Creating an optimized production build ...
- ✓ Compiled successfully in 4.8s
-   Running TypeScript ...).
+- **Docker Image**: Multi-stage production-ready standalone image (`node:24-alpine`, approx. 100MB).
+- **Node.js**: Standard Next.js standalone build (`npm run build`, requires Node.js 24+).
