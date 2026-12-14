@@ -147,6 +147,12 @@ services:
       - ./search-index.json:/run/secrets/search-index.json:ro
 ```
 
+### Cluster Layout Operations (Garage Operational Constraint)
+
+Within a single WebUI page, cluster layout actions (`UpdateClusterLayout`, `PreviewClusterLayoutChanges`, `ApplyClusterLayout`, and `RevertClusterLayout`) are serialized with an in-page lock and verified against the latest staged snapshot before applying or reverting.
+
+> **Important:** Because Garage's Admin API does not provide a distributed lock across independent clients, **do not run concurrent cluster layout modifications from multiple browser tabs, multiple WebUI instances, or `garage layout` CLI sessions at the same time**. Always perform cluster layout edits sequentially from one operator session and wait for node `Draining` and `Resync Queue` synchronization to complete before shutting down removed or gateway-converted nodes.
+
 ## Features
 
 ### Authentication

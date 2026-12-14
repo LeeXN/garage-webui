@@ -181,17 +181,20 @@ test("Garage v2.4.0 / v2.4.1 retains all v2.3+ Admin API capabilities", () => {
   assert.equal(caps.supportsStructuredStats, true);
 });
 
-test("summarizeStagedLayoutDiff explicitly lists removed, modified, and added nodes with previous/next metadata", () => {
+test("summarizeStagedLayoutDiff explicitly lists removed, gateway-demoted, modified, and added nodes plus parameter changes", () => {
   const layout = {
     version: 8,
+    parameters: { zoneRedundancy: { atLeast: 3 } },
     roles: [
       { id: "node-02", zone: "dc1", capacity: 2_000_000_000, tags: ["ssd"] },
       { id: "node-03", zone: "dc2", capacity: 2_000_000_000, tags: ["hdd"] },
+      { id: "node-04", zone: "dc3", capacity: 2_000_000_000, tags: ["ssd"] },
     ],
     stagedRoleChanges: [
-      { id: "node-01", zone: "dc3", capacity: 2_000_000_000, tags: ["nvme"] },
+      { id: "node-01", zone: "dc4", capacity: 2_000_000_000, tags: ["nvme"] },
       { id: "node-02", zone: "dc1", capacity: 4_000_000_000, tags: ["ssd"] },
       { id: "node-03", remove: true },
+      { id: "node-04", zone: "dc3", capacity: null, tags: ["gw"] },
     ],
     stagedParameters: { zoneRedundancy: { atLeast: 2 } },
   };
@@ -200,24 +203,36 @@ test("summarizeStagedLayoutDiff explicitly lists removed, modified, and added no
   assert.equal(diff.currentVersion, 8);
   assert.equal(diff.nextVersion, 9);
   assert.equal(diff.removedCount, 1);
-  assert.equal(diff.modifiedCount, 1);
+  assert.equal(diff.demotedToGatewayCount, 1);
+  assert.equal(diff.modifiedCount, 2);
   assert.equal(diff.addedCount, 1);
   assert.equal(diff.hasParameterChanges, true);
+  assert.deepEqual(diff.parameterChanges, [
+    {
+      key: "zoneRedundancy",
+      label: "Zone Redundancy",
+      previousValue: "At least 3 zone(s)",
+      nextValue: "At least 2 zone(s)",
+    },
+  ]);
 
-  // Removed nodes must appear first (highest operational risk)
+  // Removed nodes must appear first, followed by Storage->Gateway demotions, then other modifications, then additions
   assert.deepEqual(
-    diff.items.map((i) => ({ id: i.id, kind: i.kind })),
+    diff.items.map((i) => ({ id: i.id, kind: i.kind, demotedToGateway: i.demotedToGateway })),
     [
-      { id: "node-03", kind: "removed" },
-      { id: "node-02", kind: "modified" },
-      { id: "node-01", kind: "added" },
+      { id: "node-03", kind: "removed", demotedToGateway: false },
+      { id: "node-04", kind: "modified", demotedToGateway: true },
+      { id: "node-02", kind: "modified", demotedToGateway: false },
+      { id: "node-01", kind: "added", demotedToGateway: false },
     ]
   );
   assert.equal(diff.items[0].previousZone, "dc2");
   assert.equal(diff.items[0].previousCapacity, 2_000_000_000);
   assert.equal(diff.items[1].previousCapacity, 2_000_000_000);
-  assert.equal(diff.items[1].nextCapacity, 4_000_000_000);
-  assert.equal(diff.items[2].nextZone, "dc3");
+  assert.equal(diff.items[1].nextCapacity, null);
+  assert.equal(diff.items[2].previousCapacity, 2_000_000_000);
+  assert.equal(diff.items[2].nextCapacity, 4_000_000_000);
+  assert.equal(diff.items[3].nextZone, "dc4");
 });
 
 test("executeVerifiedLayoutPreview rejects stale same-version staged mutations and supports v2.1-v2.3 fallback", async () => {
@@ -278,6 +293,37 @@ test("executeVerifiedLayoutPreview rejects stale same-version staged mutations a
   });
   assert.equal(roleMismatch.status, "stale");
   assert.match(roleMismatch.reason, /did not match/i);
+
+  // 2b. Preview response layout parameters mismatch (e.g. concurrent zoneRedundancy change & revert) -> MUST reject!
+  const beforeWithParams = {
+    ...beforeLayout,
+    parameters: { zoneRedundancy: { atLeast: 3 } },
+    stagedParameters: { zoneRedundancy: { atLeast: 2 } },
+  };
+  assert.equal(
+    doesPreviewNewLayoutMatchStaged(beforeWithParams, {
+      version: 6,
+      parameters: { zoneRedundancy: { atLeast: 3 } }, // mismatch vs staged atLeast: 2
+      roles: [
+        { id: "node-1", zone: "dc1", capacity: 2000, tags: ["ssd"] },
+        { id: "node-2", zone: "dc2", capacity: 1000, tags: ["ssd"] },
+      ],
+      stagedRoleChanges: [],
+    }),
+    false
+  );
+  assert.equal(
+    doesPreviewNewLayoutMatchStaged(beforeWithParams, {
+      version: 6,
+      parameters: { zoneRedundancy: { atLeast: 2 } },
+      roles: [
+        { id: "node-1", zone: "dc1", capacity: 2000, tags: ["ssd"] },
+        { id: "node-2", zone: "dc2", capacity: 1000, tags: ["ssd"] },
+      ],
+      stagedRoleChanges: [],
+    }),
+    true
+  );
 
   // 3. Legacy Garage v2.1–v2.3 response (no `statistics`, text `message[]` only) -> succeeds cleanly with stagedDiff!
   const legacyOk = await executeVerifiedLayoutPreview({

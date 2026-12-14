@@ -149,12 +149,20 @@ export type StagedRoleChangeKind = "added" | "modified" | "removed";
 export interface StagedRoleDiffItem {
   id: string;
   kind: StagedRoleChangeKind;
+  demotedToGateway: boolean;
   previousZone: string | null;
   nextZone: string | null;
   previousCapacity: number | null;
   nextCapacity: number | null;
   previousTags: string[];
   nextTags: string[];
+}
+
+export interface StagedParameterDiffItem {
+  key: string;
+  label: string;
+  previousValue: string;
+  nextValue: string;
 }
 
 export interface StagedLayoutDiffSummary {
@@ -164,12 +172,44 @@ export interface StagedLayoutDiffSummary {
   addedCount: number;
   modifiedCount: number;
   removedCount: number;
+  demotedToGatewayCount: number;
   hasParameterChanges: boolean;
+  parameterChanges: StagedParameterDiffItem[];
+}
+
+function formatZoneRedundancyValue(val: unknown): string {
+  if (val === "maximum") return "Maximum (all zones)";
+  if (typeof val === "number") return `At least ${val} zone(s)`;
+  if (val && typeof val === "object" && "atLeast" in val) {
+    const n = (val as { atLeast?: unknown }).atLeast;
+    if (typeof n === "number") return `At least ${n} zone(s)`;
+  }
+  if (val == null) return "Default";
+  return JSON.stringify(val);
+}
+
+export function formatLayoutParameterValue(key: string, val: unknown): string {
+  if (key === "zoneRedundancy") {
+    return formatZoneRedundancyValue(val);
+  }
+  if (val == null) return "Default";
+  if (typeof val === "string" || typeof val === "number" || typeof val === "boolean") {
+    return String(val);
+  }
+  return JSON.stringify(canonicalizeJsonValue(val));
+}
+
+function formatLayoutParameterLabel(key: string): string {
+  if (key === "zoneRedundancy") return "Zone Redundancy";
+  return key
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/^./, (c) => c.toUpperCase());
 }
 
 /**
  * Builds a structured diff of staged role and parameter changes relative to the active layout
- * so operators can explicitly review added, modified, and removed storage nodes before applying.
+ * so operators can explicitly review added, modified, gateway-demoted, and removed storage nodes
+ * as well as layout parameter updates before applying.
  */
 export function summarizeStagedLayoutDiff(
   layout?: ClusterLayout | null
@@ -186,6 +226,7 @@ export function summarizeStagedLayoutDiff(
   let addedCount = 0;
   let modifiedCount = 0;
   let removedCount = 0;
+  let demotedToGatewayCount = 0;
 
   for (const change of stagedChanges) {
     const id = String(change.id);
@@ -195,6 +236,7 @@ export function summarizeStagedLayoutDiff(
       items.push({
         id,
         kind: "removed",
+        demotedToGateway: false,
         previousZone: existing?.zone ?? null,
         nextZone: null,
         previousCapacity: existing?.capacity ?? null,
@@ -207,6 +249,7 @@ export function summarizeStagedLayoutDiff(
       items.push({
         id,
         kind: "added",
+        demotedToGateway: false,
         previousZone: null,
         nextZone: change.zone ?? null,
         previousCapacity: null,
@@ -216,14 +259,21 @@ export function summarizeStagedLayoutDiff(
       });
     } else {
       modifiedCount += 1;
+      const previousCapacity = existing.capacity ?? null;
+      const nextCapacity =
+        change.capacity !== undefined ? change.capacity : previousCapacity;
+      const demotedToGateway = previousCapacity !== null && nextCapacity === null;
+      if (demotedToGateway) {
+        demotedToGatewayCount += 1;
+      }
       items.push({
         id,
         kind: "modified",
+        demotedToGateway,
         previousZone: existing.zone ?? null,
         nextZone: change.zone ?? existing.zone ?? null,
-        previousCapacity: existing.capacity ?? null,
-        nextCapacity:
-          change.capacity !== undefined ? change.capacity : (existing.capacity ?? null),
+        previousCapacity,
+        nextCapacity,
         previousTags: Array.isArray(existing.tags) ? [...existing.tags] : [],
         nextTags: Array.isArray(change.tags)
           ? [...change.tags]
@@ -234,13 +284,28 @@ export function summarizeStagedLayoutDiff(
     }
   }
 
-  // Order: removed first (highest operational risk), then modified, then added
-  const rank: Record<StagedRoleChangeKind, number> = {
-    removed: 0,
-    modified: 1,
-    added: 2,
+  // Order: removed first, then storage->gateway demotions, then other modifications, then added
+  const getRank = (item: StagedRoleDiffItem): number => {
+    if (item.kind === "removed") return 0;
+    if (item.demotedToGateway) return 1;
+    if (item.kind === "modified") return 2;
+    return 3;
   };
-  items.sort((a, b) => rank[a.kind] - rank[b.kind] || a.id.localeCompare(b.id));
+  items.sort((a, b) => getRank(a) - getRank(b) || a.id.localeCompare(b.id));
+
+  const parameterChanges: StagedParameterDiffItem[] = [];
+  if (layout?.stagedParameters && typeof layout.stagedParameters === "object") {
+    const currentParams = (layout.parameters ?? {}) as Record<string, unknown>;
+    const stagedParams = layout.stagedParameters as Record<string, unknown>;
+    for (const key of Object.keys(stagedParams).sort()) {
+      parameterChanges.push({
+        key,
+        label: formatLayoutParameterLabel(key),
+        previousValue: formatLayoutParameterValue(key, currentParams[key]),
+        nextValue: formatLayoutParameterValue(key, stagedParams[key]),
+      });
+    }
+  }
 
   return {
     currentVersion,
@@ -249,7 +314,9 @@ export function summarizeStagedLayoutDiff(
     addedCount,
     modifiedCount,
     removedCount,
+    demotedToGatewayCount,
     hasParameterChanges: layout?.stagedParameters != null,
+    parameterChanges,
   };
 }
 
@@ -352,7 +419,35 @@ export function doesPreviewNewLayoutMatchStaged(
 
   const expectedRoles = Array.from(expectedById.values());
   const actualRoles = Array.isArray(newLayout.roles) ? newLayout.roles : [];
-  return serializeNormalizedRoles(expectedRoles) === serializeNormalizedRoles(actualRoles);
+  if (serializeNormalizedRoles(expectedRoles) !== serializeNormalizedRoles(actualRoles)) {
+    return false;
+  }
+
+  // Verify layout parameters match stagedParameters (or unchanged beforeLayout.parameters)
+  if (beforeLayout.stagedParameters != null && typeof beforeLayout.stagedParameters === "object") {
+    if (!newLayout.parameters || typeof newLayout.parameters !== "object") {
+      return false;
+    }
+    const stagedParams = beforeLayout.stagedParameters as Record<string, unknown>;
+    const actualParams = newLayout.parameters as Record<string, unknown>;
+    for (const [key, expectedVal] of Object.entries(stagedParams)) {
+      if (
+        JSON.stringify(canonicalizeJsonValue(actualParams[key])) !==
+        JSON.stringify(canonicalizeJsonValue(expectedVal))
+      ) {
+        return false;
+      }
+    }
+  } else if (beforeLayout.parameters != null && newLayout.parameters != null) {
+    if (
+      JSON.stringify(canonicalizeJsonValue(beforeLayout.parameters)) !==
+      JSON.stringify(canonicalizeJsonValue(newLayout.parameters))
+    ) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 export type VerifiedLayoutPreviewOutcome =

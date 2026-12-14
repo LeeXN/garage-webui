@@ -32,6 +32,24 @@ export function ClusterLayoutStatsView({
   const summary = statistics ? summarizeLayoutComputation(statistics) : null
   const hasDiffItems = Boolean(stagedDiff && (stagedDiff.items.length > 0 || stagedDiff.hasParameterChanges))
   const removedCount = stagedDiff?.removedCount ?? 0
+  const demotedCount = stagedDiff?.demotedToGatewayCount ?? 0
+  const hasStorageRoleExit = removedCount > 0 || demotedCount > 0
+
+  const storageExitHeadline = (() => {
+    if (removedCount > 0 && demotedCount > 0) {
+      return variant === "applied"
+        ? `${removedCount} storage node(s) removed and ${demotedCount} converted to gateway`
+        : `${removedCount} storage node(s) will be removed and ${demotedCount} converted to gateway`
+    }
+    if (removedCount > 0) {
+      return variant === "applied"
+        ? `${removedCount} storage node(s) removed from layout`
+        : `${removedCount} storage node(s) will be removed from layout`
+    }
+    return variant === "applied"
+      ? `${demotedCount} storage node(s) converted to gateway (no storage role)`
+      : `${demotedCount} storage node(s) will be converted to gateway (no storage role)`
+  })()
 
   return (
     <div className="space-y-4">
@@ -51,17 +69,15 @@ export function ClusterLayoutStatsView({
         </div>
       )}
 
-      {removedCount > 0 && (
+      {hasStorageRoleExit && (
         <div className="rounded-md border border-destructive/50 bg-destructive/10 p-3 text-xs text-destructive flex items-start gap-2">
           <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
           <div className="space-y-0.5">
-            <div className="font-semibold">
-              {removedCount} storage node(s) {variant === "applied" ? "removed from layout" : "will be removed from layout"}
-            </div>
+            <div className="font-semibold">{storageExitHeadline}</div>
             <div>
               {variant === "applied"
-                ? "Do not shut down removed nodes until Garage finishes draining and resynchronizing all partitions."
-                : "After applying this layout, wait for data synchronization and node draining to complete before shutting down removed nodes."}
+                ? "Do not shut down or wipe affected nodes until Garage finishes draining and resynchronizing all partitions."
+                : "After applying this layout, wait for data synchronization and node draining to complete before shutting down or wiping affected nodes."}
             </div>
           </div>
         </div>
@@ -77,6 +93,11 @@ export function ClusterLayoutStatsView({
               {stagedDiff.removedCount > 0 && (
                 <Badge variant="destructive" className="text-[10px]">
                   -{stagedDiff.removedCount} removed
+                </Badge>
+              )}
+              {stagedDiff.demotedToGatewayCount > 0 && (
+                <Badge variant="destructive" className="text-[10px]">
+                  {stagedDiff.demotedToGatewayCount} → gateway
                 </Badge>
               )}
               {stagedDiff.modifiedCount > 0 && (
@@ -134,7 +155,11 @@ export function ClusterLayoutStatsView({
                   return (
                     <TableRow
                       key={item.id}
-                      className={item.kind === "removed" ? "bg-destructive/5" : undefined}
+                      className={
+                        item.kind === "removed" || item.demotedToGateway
+                          ? "bg-destructive/5"
+                          : undefined
+                      }
                     >
                       <TableCell className="text-xs">
                         <div className="font-mono">{item.id.substring(0, 16)}...</div>
@@ -146,6 +171,10 @@ export function ClusterLayoutStatsView({
                         {item.kind === "removed" ? (
                           <Badge variant="destructive" className="text-[10px]">
                             Remove
+                          </Badge>
+                        ) : item.demotedToGateway ? (
+                          <Badge variant="destructive" className="text-[10px]">
+                            Storage → Gateway
                           </Badge>
                         ) : item.kind === "added" ? (
                           <Badge
@@ -170,6 +199,28 @@ export function ClusterLayoutStatsView({
                 })}
               </TableBody>
             </Table>
+          )}
+          {stagedDiff.parameterChanges.length > 0 && (
+            <div className={stagedDiff.items.length > 0 ? "border-t" : undefined}>
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead className="text-xs">Layout Parameter</TableHead>
+                    <TableHead className="text-xs">Current</TableHead>
+                    <TableHead className="text-xs text-right">Target</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {stagedDiff.parameterChanges.map((p) => (
+                    <TableRow key={p.key}>
+                      <TableCell className="text-xs font-medium">{p.label}</TableCell>
+                      <TableCell className="text-xs text-muted-foreground">{p.previousValue}</TableCell>
+                      <TableCell className="text-xs text-right font-mono">{p.nextValue}</TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
           )}
         </div>
       )}

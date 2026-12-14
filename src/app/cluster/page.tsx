@@ -209,10 +209,17 @@ export default function ClusterPage() {
     const stagedSnapshot = fromPreview?.stagedSnapshot ?? serializeStagedLayoutSnapshot(layout)
     const stagedDiff = fromPreview?.stagedDiff ?? summarizeStagedLayoutDiff(layout)
 
-    // Warn before blind direct Apply if staged changes remove any storage node
-    if (!fromPreview && stagedDiff.removedCount > 0) {
+    // Warn before blind direct Apply if staged changes remove any storage node or demote one to gateway
+    if (!fromPreview && (stagedDiff.removedCount > 0 || stagedDiff.demotedToGatewayCount > 0)) {
+      const reasons: string[] = []
+      if (stagedDiff.removedCount > 0) {
+        reasons.push(`removes ${stagedDiff.removedCount} node(s)`)
+      }
+      if (stagedDiff.demotedToGatewayCount > 0) {
+        reasons.push(`converts ${stagedDiff.demotedToGatewayCount} storage node(s) to gateway`)
+      }
       const proceed = confirm(
-        `Staged layout removes ${stagedDiff.removedCount} node(s) from the cluster. We recommend using "Preview Changes" first. Apply layout v${baselineVersion + 1} now?`
+        `Staged layout ${reasons.join(" and ")}. We recommend using "Preview Changes" first. Apply layout v${baselineVersion + 1} now?`
       )
       if (!proceed) return
       if (layoutOpInFlightRef.current) return
