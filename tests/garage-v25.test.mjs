@@ -21,7 +21,7 @@ test("isGarageV25Line & isGaragePreV25 accurately classify v2.1-v2.4, v2.5-v2.6,
   assert.equal(isGarageV25Line("v2.5.0"), true);
   assert.equal(isGarageV25Line("v2.6.0"), true);
   assert.equal(isGarageV25Line("v2.4.1"), false);
-  assert.equal(isGarageV25Line("v3.0.0-beta1"), false);
+  assert.equal(isGarageV25Line("v3.0.0-beta1"), true);
   assert.equal(isGarageV25Line(null), false);
 
   assert.equal(isGaragePreV25("v2.1.0"), true);

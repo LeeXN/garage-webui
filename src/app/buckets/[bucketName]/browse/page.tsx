@@ -10,6 +10,7 @@ import { Breadcrumb, BreadcrumbItem, BreadcrumbList, BreadcrumbSeparator } from 
 import { S3ConfigDialog } from "@/components/s3-config-dialog"
 import { ShareDialog } from "@/components/share-dialog"
 import { ShareManager } from "@/components/share-manager"
+import { S3ObjectTagsDialog } from "@/components/s3-object-tags-dialog"
 import { useState, useEffect, useCallback } from "react"
 import Link from "next/link"
 import { useParams, useSearchParams, useRouter, usePathname } from "next/navigation"
@@ -34,6 +35,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Square,
+  Tag,
 } from "lucide-react"
 import { format } from "date-fns"
 import { formatBytes } from "@/lib/utils"
@@ -77,6 +79,7 @@ export default function BucketBrowserPage() {
 
   const [config, setConfig] = useState<S3Credentials | null>(null)
   const [isConfigOpen, setIsConfigOpen] = useState(false)
+  const [taggingObjectKey, setTaggingObjectKey] = useState<string | null>(null)
 
   const searchParams = useSearchParams()
   const router = useRouter()
@@ -892,6 +895,14 @@ export default function BucketBrowserPage() {
                         <Button
                           variant="ghost"
                           size="icon"
+                          onClick={() => setTaggingObjectKey(obj.Key)}
+                          title="Object tags (Garage v3.0+)"
+                        >
+                          <Tag className="h-4 w-4" />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
                           onClick={() => handleCopyKey(obj.Key)}
                           title="Copy full object key"
                         >
@@ -1007,11 +1018,24 @@ export default function BucketBrowserPage() {
                     <TableCell>{obj.LastModified ? format(new Date(obj.LastModified), "yyyy-MM-dd HH:mm:ss") : "-"}</TableCell>
                     <TableCell className="text-right">
                       <div className="flex justify-end gap-2">
-                        <Button variant="ghost" size="icon" onClick={() => handleDownload(obj.Key, obj.ETag, false)}>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          onClick={() => handleDownload(obj.Key, obj.ETag, false)}
+                          title="Download file"
+                        >
                           <Download className="h-4 w-4" />
                         </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          onClick={() => setTaggingObjectKey(obj.Key)}
+                          title="Object tags (Garage v3.0+)"
+                        >
+                          <Tag className="h-4 w-4" />
+                        </Button>
                         {permissions.write && (
-                          <Button variant="ghost" size="icon" onClick={() => handleDelete(obj.Key)} className="text-destructive hover:text-destructive">
+                          <Button variant="ghost" size="icon" onClick={() => handleDelete(obj.Key)} className="text-destructive hover:text-destructive" title="Delete file">
                             <Trash2 className="h-4 w-4" />
                           </Button>
                         )}
@@ -1065,6 +1089,17 @@ export default function BucketBrowserPage() {
         onOpenChange={setIsConfigOpen}
         onConfigSave={setConfig}
         bucketId={bucketInfo?.id}
+      />
+
+      <S3ObjectTagsDialog
+        open={taggingObjectKey !== null}
+        onOpenChange={(open) => {
+          if (!open) setTaggingObjectKey(null)
+        }}
+        bucketName={bucketName}
+        objectKey={taggingObjectKey}
+        config={config}
+        canWrite={permissions.write}
       />
     </div>
   )

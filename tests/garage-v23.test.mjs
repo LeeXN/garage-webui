@@ -428,8 +428,8 @@ test("P2: Self-node version capability detection (v2.1, v2.2, v2.3-v2.6, v3.0-be
   assert.equal(isGarageV23Line("v2.2.0"), false);
   assert.equal(isGarageV23Line("v2.3.0"), true);
   assert.equal(isGarageV23Line("v2.6.0"), true);
-  // Garage v3.0+ introduces breaking Admin API changes and must NOT be assumed v2.3-compatible
-  assert.equal(isGarageV23Line("v3.0.0-beta1"), false);
+  // Garage v3.0+ is now supported and retains v2.3+ Admin API capabilities
+  assert.equal(isGarageV23Line("v3.0.0-beta1"), true);
 
   const emptyBucket = {
     id: "a".repeat(64),
@@ -453,10 +453,13 @@ test("P2: Self-node version capability detection (v2.1, v2.2, v2.3-v2.6, v3.0-be
   assert.equal(v23Caps.supportsWebsiteRoutingRules, true);
   assert.equal(v23Caps.supportsStructuredStats, true);
 
-  // Garage v3.0-beta1 is NOT assumed v2.3-compatible
+  // Garage v3.0-beta1 enables both v2.3+ and v3.0+ capabilities
   const v3Caps = detectGarageAdminCapabilities({ selfNodeVersion: "v3.0.0-beta1", bucket: emptyBucket });
-  assert.equal(v3Caps.supportsAdminCors, false);
-  assert.equal(v3Caps.supportsStructuredStats, false);
+  assert.equal(v3Caps.supportsAdminCors, true);
+  assert.equal(v3Caps.supportsStructuredStats, true);
+  assert.equal(v3Caps.supportsAnonymousAccess, true);
+  assert.equal(v3Caps.supportsBucketTags, true);
+  assert.equal(v3Caps.websitePreservesConfigOnDisable, true);
 
   // Unknown self node version falls back to bucket fields if present, conservative false otherwise
   const unknownEmpty = detectGarageAdminCapabilities({ selfNodeVersion: null, bucket: emptyBucket });

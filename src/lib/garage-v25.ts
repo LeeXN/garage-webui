@@ -21,14 +21,13 @@ function parseGarageSemver(version?: string | null): {
 }
 
 /**
- * Matches Garage v2.5.x – v2.x Admin API v2 line (`ListBucketsInfo`, `ListKeysInfo`,
+ * Matches Garage v2.5.x – v2.x and v3.x Admin API v2 line (`ListBucketsInfo`, `ListKeysInfo`,
  * `offset`/`limit` list pagination, `NodeResp.resyncQueueLen`, `connectionParameters`).
- * Intentionally excludes Garage v3.0+ (tracked separately in Issue #5).
  */
 export function isGarageV25Line(version?: string | null): boolean {
   const parsed = parseGarageSemver(version);
   if (!parsed) return false;
-  return parsed.major === 2 && parsed.minor >= 5;
+  return parsed.major >= 3 || (parsed.major === 2 && parsed.minor >= 5);
 }
 
 /**
@@ -152,7 +151,11 @@ export function normalizeBucketInfoEntry(raw: Partial<BucketInfo> & { id: string
     objects: typeof raw.objects === "number" ? raw.objects : null,
     bytes: typeof raw.bytes === "number" ? raw.bytes : null,
     quotas: raw.quotas !== undefined ? raw.quotas : null,
-    websiteAccess: typeof raw.websiteAccess === "boolean" ? raw.websiteAccess : undefined,
+    websiteAccess:
+      typeof raw.websiteAccess === "boolean" ||
+      (typeof raw.websiteAccess === "object" && raw.websiteAccess !== null)
+        ? raw.websiteAccess
+        : undefined,
     created: typeof raw.created === "string" ? raw.created : undefined,
   };
 }

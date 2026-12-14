@@ -18,6 +18,8 @@ import { BucketCorsSettings } from "@/components/bucket-cors-settings"
 import { AdminBucketCorsCard } from "@/components/admin-bucket-cors-card"
 import { AdminBucketLifecycleCard } from "@/components/admin-bucket-lifecycle-card"
 import { AdminBucketWebsiteCard } from "@/components/admin-bucket-website-card"
+import { AdminBucketAnonymousAccessCard } from "@/components/admin-bucket-anonymous-access-card"
+import { AdminBucketTagsCard } from "@/components/admin-bucket-tags-card"
 import { detectGarageAdminCapabilities } from "@/lib/garage-v23"
 import { isZeroPermissionAliasedBucket } from "@/lib/garage-v24"
 
@@ -259,6 +261,7 @@ function AdminBucketSettings({ bucketIdOrAlias }: { bucketIdOrAlias: string }) {
             <AdminBucketWebsiteCard
               bucket={bucket}
               supportsRoutingRules={capabilities.supportsWebsiteRoutingRules}
+              preservesConfigOnDisable={capabilities.websitePreservesConfigOnDisable}
             />
 
             <Card>
@@ -328,6 +331,17 @@ function AdminBucketSettings({ bucketIdOrAlias }: { bucketIdOrAlias: string }) {
         bucket={bucket}
         supported={capabilities.supportsAdminLifecycle}
       />
+
+      <div className="grid gap-6 md:grid-cols-2">
+        <AdminBucketAnonymousAccessCard
+          bucket={bucket}
+          supported={capabilities.supportsAnonymousAccess}
+        />
+        <AdminBucketTagsCard
+          bucket={bucket}
+          supported={capabilities.supportsBucketTags}
+        />
+      </div>
 
       <Card>
         <CardHeader>

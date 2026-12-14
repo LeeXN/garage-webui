@@ -12,6 +12,7 @@ import {
   normalizeWebsiteRoutingRuleInput,
   websiteRoutingRulesEqual,
 } from "@/lib/garage-v23"
+import { normalizeBucketWebsite } from "@/lib/garage-v30"
 import { config } from "@/config"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -38,15 +39,19 @@ import {
 interface AdminBucketWebsiteCardProps {
   bucket: BucketInfo
   supportsRoutingRules?: boolean
+  preservesConfigOnDisable?: boolean
 }
 
 export function AdminBucketWebsiteCard({
   bucket,
   supportsRoutingRules = true,
+  preservesConfigOnDisable = false,
 }: AdminBucketWebsiteCardProps) {
   const updateBucket = useUpdateBucket()
-  const [indexDocument, setIndexDocument] = useState(bucket.websiteConfig?.indexDocument || "index.html")
-  const [errorDocument, setErrorDocument] = useState(bucket.websiteConfig?.errorDocument || "")
+  const website = normalizeBucketWebsite(bucket)
+  const effectivePreservesOnDisable = preservesConfigOnDisable || website.isV3Schema
+  const [indexDocument, setIndexDocument] = useState(website.indexDocument || "index.html")
+  const [errorDocument, setErrorDocument] = useState(website.errorDocument || "")
   const [isAddRuleOpen, setIsAddRuleOpen] = useState(false)
   const [isDisableConfirmOpen, setIsDisableConfirmOpen] = useState(false)
 
@@ -60,17 +65,14 @@ export function AdminBucketWebsiteCard({
   const [httpRedirectCode, setHttpRedirectCode] = useState("")
 
   useEffect(() => {
-    setIndexDocument(bucket.websiteConfig?.indexDocument || "index.html")
-    setErrorDocument(bucket.websiteConfig?.errorDocument || "")
-  }, [bucket.websiteConfig?.indexDocument, bucket.websiteConfig?.errorDocument])
+    setIndexDocument(website.indexDocument || "index.html")
+    setErrorDocument(website.errorDocument || "")
+  }, [website.indexDocument, website.errorDocument])
 
-  const routingRules: WebsiteRoutingRule[] = Array.isArray(bucket.websiteConfig?.routingRules)
-    ? bucket.websiteConfig.routingRules
-    : []
+  const routingRules: WebsiteRoutingRule[] = website.routingRules
 
   const handleWebsiteSwitchChange = async (checked: boolean) => {
     if (!checked) {
-      // Disabling Website Access in Garage clears website_config completely (including routingRules).
       setIsDisableConfirmOpen(true)
       return
     }
@@ -83,7 +85,8 @@ export function AdminBucketWebsiteCard({
           errorDocument: errorDocument.trim() || null,
         },
       })
-      if (!updated?.websiteAccess) {
+      const updatedWeb = normalizeBucketWebsite(updated)
+      if (!updatedWeb.enabled) {
         toast.error("Garage did not enable website access")
         return
       }
@@ -100,12 +103,17 @@ export function AdminBucketWebsiteCard({
         id: bucket.id,
         websiteAccess: { enabled: false },
       })
-      if (updated?.websiteAccess) {
+      const updatedWeb = normalizeBucketWebsite(updated)
+      if (updatedWeb.enabled) {
         toast.error("Garage did not disable website access")
         return
       }
       setIsDisableConfirmOpen(false)
-      toast.success("Website access disabled and website configuration cleared")
+      toast.success(
+        effectivePreservesOnDisable
+          ? "Website access disabled (configuration preserved)"
+          : "Website access disabled and website configuration cleared"
+      )
     } catch (error: unknown) {
       const msg = error instanceof Error ? error.message : "Failed to disable website access"
       toast.error(msg)
@@ -130,9 +138,8 @@ export function AdminBucketWebsiteCard({
           errorDocument: nextErrorDoc,
         },
       })
-      const actualIndex = updated?.websiteConfig?.indexDocument || null
-      const actualError = updated?.websiteConfig?.errorDocument || null
-      if (actualIndex !== trimmedIndex || actualError !== nextErrorDoc) {
+      const updatedWeb = normalizeBucketWebsite(updated)
+      if (updatedWeb.indexDocument !== trimmedIndex || updatedWeb.errorDocument !== nextErrorDoc) {
         toast.error("Garage did not apply the requested website document changes")
         return
       }
@@ -149,8 +156,8 @@ export function AdminBucketWebsiteCard({
   ): Promise<boolean> => {
     // Always preserve server-saved index/error documents so adding/deleting a routing rule
     // never accidentally commits unsaved local form input from the documents editor.
-    const currentIndex = bucket.websiteConfig?.indexDocument || "index.html"
-    const currentError = bucket.websiteConfig?.errorDocument ?? null
+    const currentIndex = website.indexDocument || "index.html"
+    const currentError = website.errorDocument ?? null
     try {
       const updated = await updateBucket.mutateAsync({
         id: bucket.id,
@@ -161,7 +168,8 @@ export function AdminBucketWebsiteCard({
           routingRules: nextRoutingRules,
         },
       })
-      if (!websiteRoutingRulesEqual(updated?.websiteConfig?.routingRules, nextRoutingRules)) {
+      const updatedWeb = normalizeBucketWebsite(updated)
+      if (!websiteRoutingRulesEqual(updatedWeb.routingRules, nextRoutingRules)) {
         toast.error(
           "Garage did not apply the requested Website Routing Rules (verify Garage v2.3.0+ support and refresh)."
         )
@@ -252,13 +260,32 @@ export function AdminBucketWebsiteCard({
           <Label htmlFor="website-access">Website Access</Label>
           <Switch
             id="website-access"
-            checked={bucket.websiteAccess}
+            checked={website.enabled}
             disabled={updateBucket.isPending}
             onCheckedChange={handleWebsiteSwitchChange}
           />
         </div>
 
-        {bucket.websiteAccess && (
+        {!website.enabled &&
+          effectivePreservesOnDisable &&
+          (website.indexDocument || website.errorDocument || routingRules.length > 0) && (
+            <div className="rounded-md border bg-muted/30 p-2.5 text-xs text-muted-foreground space-y-0.5">
+              <div className="font-medium text-foreground">
+                Saved website configuration preserved (Garage v3.0+):
+              </div>
+              <div>
+                Index: <code>{website.indexDocument || "index.html"}</code>
+                {website.errorDocument && (
+                  <>
+                    {" "}· Error: <code>{website.errorDocument}</code>
+                  </>
+                )}
+                {" "}· Routing rules: <strong>{routingRules.length}</strong>
+              </div>
+            </div>
+          )}
+
+        {website.enabled && (
           <div className="space-y-4 pt-2 border-t">
             <div className="space-y-2">
               <Label>Website URL</Label>
@@ -390,22 +417,42 @@ export function AdminBucketWebsiteCard({
           </div>
         )}
 
-        <Dialog open={isDisableConfirmOpen} onOpenChange={setIsDisableConfirmOpen}>
-          <DialogContent className="sm:max-w-[460px]">
+        <Dialog
+          open={isDisableConfirmOpen}
+          onOpenChange={(open) => {
+            if (!open && updateBucket.isPending) return
+            setIsDisableConfirmOpen(open)
+          }}
+        >
+          <DialogContent
+            className="sm:max-w-[460px]"
+            onEscapeKeyDown={(e) => {
+              if (updateBucket.isPending) e.preventDefault()
+            }}
+            onPointerDownOutside={(e) => {
+              if (updateBucket.isPending) e.preventDefault()
+            }}
+          >
             <DialogHeader>
-              <DialogTitle className="flex items-center gap-2 text-destructive">
+              <DialogTitle className={`flex items-center gap-2 ${effectivePreservesOnDisable ? "" : "text-destructive"}`}>
                 <AlertTriangle className="w-5 h-5" /> Disable Website Access?
               </DialogTitle>
               <DialogDescription>
-                In Garage, disabling website access permanently clears the bucket&apos;s website configuration. Re-enabling later will not restore your previous settings.
+                {effectivePreservesOnDisable
+                  ? "Public HTTP website serving will stop immediately. On Garage v3.0+, your index/error documents and routing rules are preserved if you re-enable website access later."
+                  : "In Garage v2.x, disabling website access permanently clears the bucket's website configuration. Re-enabling later will not restore your previous settings."}
               </DialogDescription>
             </DialogHeader>
             <div className="rounded-md border p-3 bg-muted/40 text-xs space-y-1.5">
-              <div className="font-medium text-foreground">The following configuration will be cleared:</div>
+              <div className="font-medium text-foreground">
+                {effectivePreservesOnDisable
+                  ? "Configuration that will be preserved while disabled:"
+                  : "The following configuration will be cleared:"}
+              </div>
               <ul className="list-disc list-inside text-muted-foreground space-y-1">
-                <li>Index document: <code>{bucket.websiteConfig?.indexDocument || "index.html"}</code></li>
-                {bucket.websiteConfig?.errorDocument && (
-                  <li>Error document: <code>{bucket.websiteConfig.errorDocument}</code></li>
+                <li>Index document: <code>{website.indexDocument || "index.html"}</code></li>
+                {website.errorDocument && (
+                  <li>Error document: <code>{website.errorDocument}</code></li>
                 )}
                 <li>
                   Routing rules: <strong>{routingRules.length}</strong> rule(s)
@@ -413,22 +460,40 @@ export function AdminBucketWebsiteCard({
               </ul>
             </div>
             <DialogFooter>
-              <Button variant="outline" onClick={() => setIsDisableConfirmOpen(false)}>
+              <Button variant="outline" disabled={updateBucket.isPending} onClick={() => setIsDisableConfirmOpen(false)}>
                 Cancel
               </Button>
               <Button
-                variant="destructive"
+                variant={effectivePreservesOnDisable ? "default" : "destructive"}
                 disabled={updateBucket.isPending}
                 onClick={handleConfirmDisableWebsite}
               >
-                {updateBucket.isPending ? "Disabling..." : "Disable & Clear Config"}
+                {updateBucket.isPending
+                  ? "Disabling..."
+                  : effectivePreservesOnDisable
+                    ? "Disable Website"
+                    : "Disable & Clear Config"}
               </Button>
             </DialogFooter>
           </DialogContent>
         </Dialog>
 
-        <Dialog open={isAddRuleOpen} onOpenChange={setIsAddRuleOpen}>
-          <DialogContent className="sm:max-w-[520px]">
+        <Dialog
+          open={isAddRuleOpen}
+          onOpenChange={(open) => {
+            if (!open && updateBucket.isPending) return
+            setIsAddRuleOpen(open)
+          }}
+        >
+          <DialogContent
+            className="sm:max-w-[520px]"
+            onEscapeKeyDown={(e) => {
+              if (updateBucket.isPending) e.preventDefault()
+            }}
+            onPointerDownOutside={(e) => {
+              if (updateBucket.isPending) e.preventDefault()
+            }}
+          >
             <DialogHeader>
               <DialogTitle>Add Website Routing Rule</DialogTitle>
               <DialogDescription>

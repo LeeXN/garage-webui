@@ -8,12 +8,12 @@ Because Garage evolves its Admin API across minor and major releases, **`main` a
 
 | Garage Version | Recommended Branch | Release Tag(s) | Admin API & Feature Notes |
 |----------------|--------------------|----------------|---------------------------|
-| **v2.5.0 – v2.6.0** *(Latest supported)* | `main` *(maintenance branch `garage-v2.5` created on release)* | *(pending release)* | Garage `v2.6.0` has no Admin API schema changes vs `v2.5.0`; migrates Buckets & Keys pages to server-paginated `/v2/ListBucketsInfo` and `/v2/ListKeysInfo` (inclusive keyset pagination), surfaces `NodeResp.resyncQueueLen` and node `connectionParameters` (region, S3/K2V endpoints, addressing style). Note: Garage `v2.5.0+` restricts S3 BucketLifecycle calls to keys with `owner` permission. Backward-compatible with v2.1–v2.4. |
+| **v3.0.0-beta1** *(Latest supported — beta)* | `main` *(maintenance branch `garage-v3.0` created on release)* | *(pending release)* | Unified `BucketWebsiteAccess` object (disabling website preserves documents & routing rules per Garage #1547), Bucket Anonymous HTTP Access (`anonymousAccess.allowedOperations`) with risk warnings & snapshot-verified confirmation, Bucket Tags (`tags`), S3 Object Tagging (`Get/Put/DeleteObjectTagging`) in File Browser, removal of deprecated `freeform` statistics & `LocalGetNodeInfoResponse.isUp`. Backward-compatible with `v2.1 – v2.6`. *(Prometheus note: Garage `v3.0+` prefixes metrics with `garage_`; WebUI proxies `/metrics` without parsing metric names.)* |
+| **v2.5.0 – v2.6.0** | `garage-v2.5` | `v2.6.0-20261214` | Garage `v2.6.0` has no Admin API schema changes vs `v2.5.0`; migrates Buckets & Keys pages to server-paginated `/v2/ListBucketsInfo` and `/v2/ListKeysInfo` (inclusive keyset pagination), surfaces `NodeResp.resyncQueueLen` and node `connectionParameters` (region, S3/K2V endpoints, addressing style). Note: Garage `v2.5.0+` restricts S3 BucketLifecycle calls to keys with `owner` permission. Backward-compatible with v2.1–v2.4. |
 | **v2.4.0 – v2.4.1** | `garage-v2.4` | `v2.4.1-20261214` | Garage `v2.4.1` has no Admin API changes vs `v2.4.0`; structured layout preview/apply computation statistics (`PreviewClusterLayoutChanges` / `ApplyClusterLayout`), staged role & parameter diff warnings, node `draining` status & `metadataPartition` disk usage, and zero-permission local-alias handling (#1498). |
 | **v2.3.x** | `garage-v2.3` | `v2.3.0-20261214` | Admin API CORS & Lifecycle rules (with expiration deletion confirmation), Website routing rules, structured `GetClusterStatistics`, structured `GetNodeStatistics` (block manager & table stats). |
 | **v2.1.x – v2.2.x** | `garage-v2.1` | `v2.1.0-20261214` | Garage `v2.2.0` has no Admin API v2 schema changes vs `v2.1.0`; includes recursive object search & optional SQLite FTS5 indexing. |
 | **v2.1.0** *(Legacy tag)* | `garage-v2.1` | `v2.1.0-20251211` | Initial Garage `v2.1.0` WebUI release (prior to recursive object search). |
-| **v3.0.x** | *(Tracked via Issue [#5](https://github.com/LeeXN/garage-webui/issues/5))* | — | Upcoming dedicated adaptation branch (`garage-v3.0`). |
 
 > Maintenance branches (`garage-v*`) receive essential bug fixes and security fixes without backporting newer Garage API features. If you run a pinned Garage version in production, checkout the matching `garage-v*` branch or pull the matching release tag.
 
@@ -180,8 +180,8 @@ Monitor your Garage cluster health, capacity, rebalancing activity, and client e
 ### Bucket Management
 Create, browse, search, and configure buckets:
 - **Paginated Bucket List (`/buckets`)**: Server-side inclusive keyset pagination (`25 / 50 / 100` per page) using `GET /v2/ListBucketsInfo` on Garage `v2.5+` (with per-page fallback on `v2.1 – v2.4`). Pagination is live (not snapshot-isolated), so concurrent additions/deletions may shift page boundaries. Unavailable stats render as `—` rather than `0`.
-- **Object Browser (`/buckets/[bucketName]/browse`)**: Directory browsing with pagination (>1,000 objects), streaming uploads/downloads, and **recursive filename search** (live budgeted scan + optional persistent SQLite FTS5 index for 100k–1M+ objects).
-- **Admin Bucket Settings (`/buckets/[bucketName]/settings`)**: Quotas, global aliases, key permissions (with **`Local alias only (no permissions)`** badges for Garage `v2.4+` #1498), **Admin CORS rules**, **Lifecycle expiration rules** (disabled by default with explicit deletion risk confirmation and pre-save snapshot verification), and **Website access & routing rules** (with clear confirmation before disabling Website).
+- **Object Browser (`/buckets/[bucketName]/browse`)**: Directory browsing with pagination (>1,000 objects), streaming uploads/downloads, **S3 Object Tagging** (`v3.0+`, up to 10 key-value tags per object from directory or search rows), and **recursive filename search** (live budgeted scan + optional persistent SQLite FTS5 index for 100k–1M+ objects).
+- **Admin Bucket Settings (`/buckets/[bucketName]/settings`)**: Quotas, global aliases, key permissions (with **`Local alias only (no permissions)`** badges for Garage `v2.4+` #1498), **Admin CORS rules**, **Lifecycle expiration rules** (disabled by default with explicit deletion risk confirmation and pre-save snapshot verification), **Website access & routing rules** (preserves documents & routing rules when toggled off on Garage `v3.0+`; warns before clearing on `v2.x`), **Anonymous HTTP Access** (`v3.0+`, configurable allowed S3 operations with risk classification and snapshot-verified confirmation), and **Bucket Tags** (`v3.0+`, up to 50 key-value tags).
 
 | Bucket List | Bucket Settings |
 |-------------|-----------------|
@@ -204,6 +204,7 @@ Manage Access Keys and bucket permissions:
 Specialized permission-aware interface for S3 Access Key logins:
 - Paginated authorized bucket list (`25 / 50 / 100` per page) with bounded-budget, on-demand per-page stats enrichment (restricted strictly to the authenticated key's authorized buckets on the primary cluster; unavailable stats display as `—`).
 - Recursive object search & streaming downloads using live S3 credential verification.
+- Object tagging dialog (`v3.0+`): inspect object tags with Read permission and add/edit/delete up to 10 tags with Write permission (gracefully reports when connected to Garage `< v3.0`).
 - Bucket CORS configuration (non-destructive merge preserving third-party rules) and usage/quota view.
 - *Note (Garage `v2.5.0+`)*: S3 `(Put/Get/Delete)BucketLifecycle` API calls require `owner` permission on the target bucket.
 

@@ -904,10 +904,14 @@ export default function ClusterPage() {
                           </TableBody>
                         </Table>
                       </div>
-                    ) : (
+                    ) : selectedStats.freeform ? (
                       <pre className="text-xs font-mono bg-muted p-3 rounded overflow-x-auto whitespace-pre-wrap">
                         {selectedStats.freeform}
                       </pre>
+                    ) : (
+                      <div className="text-sm text-muted-foreground">
+                        No table statistics reported for this node.
+                      </div>
                     )}
                   </>
                 )}
