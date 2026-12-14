@@ -22,12 +22,13 @@ import {
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { useState, useEffect, useRef } from "react"
-import { Trash2, Plus, Settings, FolderOpen, ChevronLeft, ChevronRight } from "lucide-react"
+import { Trash2, Plus, Settings, FolderOpen, ChevronLeft, ChevronRight, RefreshCw } from "lucide-react"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import Link from "next/link"
 import { toast } from "sonner"
 import { useAuth } from "@/lib/auth-context"
 import { formatBytes } from "@/lib/utils"
+import { createS3PageEnrichController } from "@/lib/garage-v25"
 
 interface S3BucketInfo {
     id: string
@@ -86,15 +87,19 @@ export default function BucketsPage() {
   const [s3PageIndex, setS3PageIndex] = useState(0)
   const [s3Loading, setS3Loading] = useState(false)
   const [s3Enriching, setS3Enriching] = useState(false)
+  const [s3RetryableCount, setS3RetryableCount] = useState(0)
+  const [s3RetryNonce, setS3RetryNonce] = useState(0)
   const [canCreateBucket, setCanCreateBucket] = useState(false)
-  const s3EnrichAttemptedRef = useRef<Set<string>>(new Set())
+  const s3EnrichCtrlRef = useRef(createS3PageEnrichController())
 
   const [isCreateOpen, setIsCreateOpen] = useState(false)
   const [newBucketAlias, setNewBucketAlias] = useState("")
 
   useEffect(() => {
       if (mode === "S3" && s3Credentials) {
-          s3EnrichAttemptedRef.current = new Set()
+          s3EnrichCtrlRef.current.resetPageVisit("init")
+          setS3Enriching(false)
+          setS3RetryableCount(0)
           setS3PageIndex(0)
           const fetchS3Buckets = async () => {
               setS3Loading(true)
@@ -195,35 +200,41 @@ export default function BucketsPage() {
 
   // On-demand per-page stats enrichment for S3 buckets that exceeded the initial listBuckets time budget
   useEffect(() => {
-    if (mode !== "S3" || !s3Credentials || s3Loading || s3Buckets.length === 0) return
+    const ctrl = s3EnrichCtrlRef.current
+    if (mode !== "S3" || !s3Credentials || s3Loading || s3Buckets.length === 0) {
+      ctrl.cancelActive((st) => {
+        setS3Enriching(st.isEnriching)
+        setS3RetryableCount(st.retryableNames.length)
+      })
+      return
+    }
+
+    const pageKey = `${s3PageIndex}:${pageSize}`
     const pageStart = s3PageIndex * pageSize
     const visible = s3Buckets.slice(pageStart, pageStart + pageSize)
-    const missingNames = visible
-      .filter((b) => b.objects === null && b.id && !s3EnrichAttemptedRef.current.has(b.id))
-      .map((b) => b.id)
-    if (missingNames.length === 0) return
 
-    missingNames.forEach((n) => s3EnrichAttemptedRef.current.add(n))
-    const controller = new AbortController()
-    setS3Enriching(true)
-
-    fetch("/api/s3", {
-      method: "POST",
-      signal: controller.signal,
-      body: JSON.stringify({
-        action: "enrichBucketStats",
-        config: s3Credentials,
-        params: { bucketNames: missingNames },
-      }),
-    })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (controller.signal.aborted || !data?.statsByName) return
-        const statsByName = data.statsByName as Record<
-          string,
-          { objects: number; bytes: number; quotas: { maxSize: number | null; maxObjects: number | null } }
-        >
-        if (Object.keys(statsByName).length === 0) return
+    void ctrl.runPageEnrichment({
+      pageKey,
+      visibleBuckets: visible,
+      fetchStats: async (bucketNames, signal) => {
+        const res = await fetch("/api/s3", {
+          method: "POST",
+          signal,
+          body: JSON.stringify({
+            action: "enrichBucketStats",
+            config: s3Credentials,
+            params: { bucketNames },
+          }),
+        })
+        if (!res.ok) return null
+        const data = await res.json()
+        return data?.statsByName || null
+      },
+      onStateChange: (st) => {
+        setS3Enriching(st.isEnriching)
+        setS3RetryableCount(st.retryableNames.length)
+      },
+      onStatsResolved: (statsByName) => {
         setS3Buckets((prev) =>
           prev.map((b) => {
             const st = statsByName[b.id]
@@ -232,18 +243,16 @@ export default function BucketsPage() {
               : b
           })
         )
-      })
-      .catch(() => {
-        // Ignore abort/network errors; bucket remains marked unavailable ("—")
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) {
-          setS3Enriching(false)
-        }
-      })
+      },
+    })
 
-    return () => controller.abort()
-  }, [mode, s3Credentials, s3Loading, s3Buckets, s3PageIndex, pageSize])
+    return () => {
+      ctrl.cancelActive((st) => {
+        setS3Enriching(st.isEnriching)
+        setS3RetryableCount(st.retryableNames.length)
+      })
+    }
+  }, [mode, s3Credentials, s3Loading, s3Buckets, s3PageIndex, pageSize, s3RetryNonce])
 
   const s3TotalPages = Math.max(1, Math.ceil(s3Buckets.length / pageSize))
   const s3PageBuckets = s3Buckets.slice(s3PageIndex * pageSize, (s3PageIndex + 1) * pageSize)
@@ -457,10 +466,26 @@ export default function BucketsPage() {
       ) : (
         s3Buckets.length > 0 && (
           <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
-            <div className="text-xs text-muted-foreground">
-              Page {s3PageIndex + 1} of {s3TotalPages} · Showing {s3PageBuckets.length} of{" "}
-              {s3Buckets.length} bucket(s)
-              {s3Enriching ? " · Loading stats..." : ""}
+            <div className="flex items-center gap-2 text-xs text-muted-foreground">
+              <span>
+                Page {s3PageIndex + 1} of {s3TotalPages} · Showing {s3PageBuckets.length} of{" "}
+                {s3Buckets.length} bucket(s)
+                {s3Enriching ? " · Loading stats..." : ""}
+              </span>
+              {!s3Enriching && s3RetryableCount > 0 && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 px-2 text-xs"
+                  onClick={() => {
+                    s3EnrichCtrlRef.current.clearDeferredForRetry()
+                    setS3RetryableCount(0)
+                    setS3RetryNonce((n) => n + 1)
+                  }}
+                >
+                  <RefreshCw className="h-3 w-3 mr-1" /> Retry missing stats ({s3RetryableCount})
+                </Button>
+              )}
             </div>
             <div className="flex items-center gap-2">
               <span className="text-xs text-muted-foreground">Per page</span>

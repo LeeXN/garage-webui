@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   buildPaginatedListUrl,
+  createS3PageEnrichController,
   enrichS3BucketStats,
   fetchBucketsPage,
   fetchKeysPage,
@@ -318,6 +319,170 @@ test("P1-1, P2-1, P2-2: enrichS3BucketStats covers 30/5000 late-ID sparse bucket
   });
   assert.equal(abortedRes.complete, false);
   assert.deepEqual(abortedRes.statsByName, {});
+
+  // 5. Slow Admin API exceeding budgetMs MID-FLIGHT: stops subsequent batches and preserves already-succeeded results!
+  const midFlightBatches = [];
+  const slowEntries = Array.from({ length: 15 }, (_, i) => ({
+    id: `slow-${i}`,
+    globalAliases: [`slow-b-${i}`],
+    localAliases: [],
+    permissions: { read: true, write: false, owner: false },
+  }));
+  const slowRes = await enrichS3BucketStats({
+    bucketNames: slowEntries.map((e) => e.globalAliases[0]),
+    accessKeyId: "GKslow",
+    internalEndpoint: "http://garage:3900",
+    primaryS3Endpoint: "http://garage:3900",
+    adminBaseUrl: "http://garage:3903",
+    adminToken: "admin-tok",
+    budgetMs: 220,
+    chunkSize: 5,
+    fetchImpl: async (url, init) => {
+      const s = String(url);
+      if (s.includes("GetKeyInfo")) {
+        return new Response(JSON.stringify({ accessKeyId: "GKslow", buckets: slowEntries }), { status: 200 });
+      }
+      const id = decodeURIComponent(s.split("id=")[1]);
+      const idx = Number(id.replace("slow-", ""));
+      midFlightBatches.push(idx);
+      // Batch 0 (0..4) succeeds quickly (~20ms); Batch 1 (5..9) sleeps past budgetMs (220ms) and respects signal!
+      const delayMs = idx < 5 ? 20 : 600;
+      await new Promise((resolve, reject) => {
+        const t = setTimeout(resolve, delayMs);
+        init?.signal?.addEventListener("abort", () => {
+          clearTimeout(t);
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+      });
+      return new Response(JSON.stringify({ objects: idx + 1, bytes: (idx + 1) * 10, quotas: { maxSize: null, maxObjects: null } }), { status: 200 });
+    },
+  });
+  assert.equal(slowRes.complete, false);
+  // Batch 0 (5 buckets) preserved, Batch 2 (10..14) NEVER started after budget expired!
+  assert.equal(Object.keys(slowRes.statsByName).length, 5);
+  assert.equal(slowRes.statsByName["slow-b-0"].objects, 1);
+  assert.equal(slowRes.statsByName["slow-b-4"].objects, 5);
+  assert.equal(slowRes.statsByName["slow-b-10"], undefined);
+  assert.equal(midFlightBatches.some((idx) => idx >= 10), false);
+});
+
+test("Round-2 P1: createS3PageEnrichController handles page-switch abort recovery, 30/100 partial retry, and loading cleanup on complete pages", async () => {
+  const ctrl = createS3PageEnrichController();
+  const stateLog = [];
+
+  // Build 100 buckets on page 1 (all missing stats) + 10 buckets on page 2 (all complete stats!)
+  const page1Buckets = Array.from({ length: 100 }, (_, i) => ({
+    id: `p1-b${i}`,
+    objects: null,
+  }));
+  const page2CompleteBuckets = Array.from({ length: 10 }, (_, i) => ({
+    id: `p2-b${i}`,
+    objects: i + 1,
+  }));
+
+  // Scenario A + C: Start enriching Page 1, switch to Page 2 (complete stats) MID-FLIGHT -> aborts Page 1 & clears loading!
+  let abortSeen = false;
+  const p1InFlight = ctrl.runPageEnrichment({
+    pageKey: "0:100",
+    visibleBuckets: page1Buckets,
+    fetchStats: (_names, signal) =>
+      new Promise((resolve, reject) => {
+        signal.addEventListener("abort", () => {
+          abortSeen = true;
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+        setTimeout(() => resolve({}), 1000);
+      }),
+    onStateChange: (st) => stateLog.push({ ...st }),
+    onStatsResolved: () => {},
+  });
+
+  // Switch to Page 2 where stats are already complete
+  ctrl.cancelActive((st) => stateLog.push({ ...st }));
+  const p2Res = await ctrl.runPageEnrichment({
+    pageKey: "1:100",
+    visibleBuckets: page2CompleteBuckets,
+    fetchStats: async () => {
+      throw new Error("Should not fetch for complete page 2");
+    },
+    onStateChange: (st) => stateLog.push({ ...st }),
+    onStatsResolved: () => {},
+  });
+  const p1AbortedRes = await p1InFlight;
+
+  assert.equal(abortSeen, true);
+  assert.equal(p1AbortedRes.status, "aborted");
+  assert.equal(p2Res.status, "noop");
+  // Loading state MUST be false after switching to a complete page!
+  assert.equal(stateLog[stateLog.length - 1].isEnriching, false);
+
+  // Return to Page 1 -> ALL 100 buckets MUST be requested again (not stuck in attempted set!)
+  // Scenario B: Budget returns only 30 out of 100 buckets -> remaining 70 are retryable, NOT permanently lost!
+  let requestedOnReturn = [];
+  const partialRes = await ctrl.runPageEnrichment({
+    pageKey: "0:100",
+    visibleBuckets: page1Buckets,
+    fetchStats: async (names) => {
+      requestedOnReturn = names;
+      const out = {};
+      for (const n of names.slice(0, 30)) {
+        out[n] = { objects: 7, bytes: 70, quotas: { maxSize: null, maxObjects: null } };
+      }
+      return out;
+    },
+    onStateChange: (st) => stateLog.push({ ...st }),
+    onStatsResolved: (resolved) => {
+      for (const b of page1Buckets) {
+        if (resolved[b.id]) b.objects = resolved[b.id].objects;
+      }
+    },
+  });
+
+  assert.equal(requestedOnReturn.length, 100, "Returning to aborted Page 1 must re-request all 100 buckets");
+  assert.equal(partialRes.status, "completed");
+  assert.equal(partialRes.resolvedCount, 30);
+  assert.equal(partialRes.remainingCount, 70);
+  assert.equal(stateLog[stateLog.length - 1].isEnriching, false);
+  assert.equal(stateLog[stateLog.length - 1].retryableNames.length, 70);
+
+  // Staying on Page 1 immediately re-running effect MUST NOT infinite-loop
+  const stayNoop = await ctrl.runPageEnrichment({
+    pageKey: "0:100",
+    visibleBuckets: page1Buckets,
+    fetchStats: async () => {
+      throw new Error("Must not auto-loop on same page visit");
+    },
+    onStateChange: (st) => stateLog.push({ ...st }),
+    onStatsResolved: () => {},
+  });
+  assert.equal(stayNoop.status, "noop");
+
+  // Explicit retry (or leaving & returning to Page 1) MUST request ONLY the remaining 70 buckets!
+  ctrl.clearDeferredForRetry();
+  let requestedOnRetry = [];
+  const retryRes = await ctrl.runPageEnrichment({
+    pageKey: "0:100",
+    visibleBuckets: page1Buckets,
+    fetchStats: async (names) => {
+      requestedOnRetry = names;
+      const out = {};
+      for (const n of names) {
+        out[n] = { objects: 9, bytes: 90, quotas: { maxSize: null, maxObjects: null } };
+      }
+      return out;
+    },
+    onStateChange: (st) => stateLog.push({ ...st }),
+    onStatsResolved: (resolved) => {
+      for (const b of page1Buckets) {
+        if (resolved[b.id]) b.objects = resolved[b.id].objects;
+      }
+    },
+  });
+  assert.equal(requestedOnRetry.length, 70, "Retry must request ONLY the 70 remaining buckets");
+  assert.equal(retryRes.status, "completed");
+  assert.equal(retryRes.resolvedCount, 70);
+  assert.equal(retryRes.remainingCount, 0);
+  assert.equal(page1Buckets.every((b) => typeof b.objects === "number"), true);
 });
 
 test("fetchKeysPage uses ListKeysInfo on v2.5+ and falls back to ListKeys on v2.1-v2.4", async () => {

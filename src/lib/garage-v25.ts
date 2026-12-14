@@ -544,6 +544,163 @@ export async function enrichS3BucketStats(params: {
   return { statsByName, complete };
 }
 
+export interface S3PageEnrichState {
+  isEnriching: boolean;
+  retryableNames: string[];
+}
+
+/**
+ * Pure request-lifecycle controller for S3 per-page stats enrichment:
+ * - Tracks an active request token so stale/aborted requests never corrupt loading state.
+ * - On abort (e.g. rapid page switch), releases all pending bucket names AND clears loading state.
+ * - On partial completion (e.g. 30/100 returned within budget) or failure, keeps only unresolved
+ *   names in the current page-visit's retryable set (preventing infinite auto-retry loops on the
+ *   same page while allowing immediate recovery on page revisit or explicit retry).
+ */
+export function createS3PageEnrichController() {
+  let activeRequestId = 0;
+  let activeAbort: AbortController | null = null;
+  let activePageKey = "";
+  const pageDeferredNames = new Set<string>();
+
+  return {
+    /**
+     * Resets per-page deferred/failed markers (call on page change, pageSize change, or manual retry).
+     */
+    resetPageVisit(pageKey: string) {
+      if (activeAbort) {
+        activeAbort.abort();
+        activeAbort = null;
+      }
+      activeRequestId += 1;
+      activePageKey = pageKey;
+      pageDeferredNames.clear();
+    },
+
+    /**
+     * Clears deferred markers for the current page so unresolved buckets can be retried immediately.
+     */
+    clearDeferredForRetry() {
+      pageDeferredNames.clear();
+    },
+
+    getDeferredCount(): number {
+      return pageDeferredNames.size;
+    },
+
+    /**
+     * Computes which visible buckets on the current page still need enrichment.
+     */
+    selectMissingNames(visibleBuckets: Array<{ id: string; objects: number | null }>): string[] {
+      return visibleBuckets
+        .filter((b) => b.objects === null && b.id && !pageDeferredNames.has(b.id))
+        .map((b) => b.id);
+    },
+
+    /**
+     * Executes an enrichment request for the visible page, handling abort, partial results,
+     * and loading state transitions safely.
+     */
+    async runPageEnrichment(params: {
+      pageKey: string;
+      visibleBuckets: Array<{ id: string; objects: number | null }>;
+      fetchStats: (
+        bucketNames: string[],
+        signal: AbortSignal
+      ) => Promise<Record<string, S3BucketStatsEntry> | null>;
+      onStateChange: (state: S3PageEnrichState) => void;
+      onStatsResolved: (statsByName: Record<string, S3BucketStatsEntry>) => void;
+    }): Promise<{ status: "noop" | "aborted" | "completed" | "failed"; resolvedCount: number; remainingCount: number }> {
+      if (params.pageKey !== activePageKey) {
+        this.resetPageVisit(params.pageKey);
+      }
+
+      const missingNames = this.selectMissingNames(params.visibleBuckets);
+      if (missingNames.length === 0) {
+        if (activeAbort) {
+          activeAbort.abort();
+          activeAbort = null;
+        }
+        activeRequestId += 1;
+        params.onStateChange({
+          isEnriching: false,
+          retryableNames: Array.from(pageDeferredNames),
+        });
+        return { status: "noop", resolvedCount: 0, remainingCount: pageDeferredNames.size };
+      }
+
+      if (activeAbort) {
+        activeAbort.abort();
+      }
+      const controller = new AbortController();
+      activeAbort = controller;
+      const reqId = ++activeRequestId;
+
+      params.onStateChange({
+        isEnriching: true,
+        retryableNames: Array.from(pageDeferredNames),
+      });
+
+      try {
+        const statsByName = await params.fetchStats(missingNames, controller.signal);
+        if (controller.signal.aborted || reqId !== activeRequestId) {
+          return { status: "aborted", resolvedCount: 0, remainingCount: missingNames.length };
+        }
+
+        const resolved = statsByName || {};
+        const resolvedKeys = Object.keys(resolved);
+
+        // Update deferred set BEFORE notifying caller (so synchronous re-renders see final state)
+        let remainingCount = 0;
+        for (const name of missingNames) {
+          if (resolved[name]) {
+            pageDeferredNames.delete(name);
+          } else {
+            pageDeferredNames.add(name);
+            remainingCount += 1;
+          }
+        }
+
+        activeAbort = null;
+        if (resolvedKeys.length > 0) {
+          params.onStatsResolved(resolved);
+        }
+
+        params.onStateChange({
+          isEnriching: false,
+          retryableNames: Array.from(pageDeferredNames),
+        });
+        return { status: "completed", resolvedCount: resolvedKeys.length, remainingCount };
+      } catch {
+        if (controller.signal.aborted || reqId !== activeRequestId) {
+          return { status: "aborted", resolvedCount: 0, remainingCount: missingNames.length };
+        }
+        for (const name of missingNames) {
+          pageDeferredNames.add(name);
+        }
+        activeAbort = null;
+        params.onStateChange({
+          isEnriching: false,
+          retryableNames: Array.from(pageDeferredNames),
+        });
+        return { status: "failed", resolvedCount: 0, remainingCount: missingNames.length };
+      }
+    },
+
+    cancelActive(onStateChange?: (state: S3PageEnrichState) => void) {
+      if (activeAbort) {
+        activeAbort.abort();
+        activeAbort = null;
+      }
+      activeRequestId += 1;
+      onStateChange?.({
+        isEnriching: false,
+        retryableNames: Array.from(pageDeferredNames),
+      });
+    },
+  };
+}
+
 /**
  * Resolves a node's effective resync queue length, preferring `NodeResp.resyncQueueLen`
  * introduced in Garage v2.5.0 (`GetClusterStatus`) and falling back to
