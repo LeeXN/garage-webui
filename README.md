@@ -2,9 +2,24 @@
 
 A modern, feature-rich Web UI for [Garage S3](https://garagehq.deuxfleurs.fr/), built with Next.js.
 
+## Why Garage WebUI? (vs. Garage v2.6+ Built-in WebAdmin)
+
+Starting with **Garage `v2.6.0`**, Garage ships a built-in **WebAdmin** interface directly on the Admin API port (`3903`) for core cluster operations (cluster status, layout editing, buckets/keys, and maintenance tasks). Built-in WebAdmin is convenient when you only need an Admin-API console with zero extra containers.
+
+**Garage WebUI** is designed for teams, backup operators, and multi-tenant deployments that need **full S3 object management, end-user access, million-scale search, cross-version support, and stronger operational safety guardrails**:
+
+| Capability | Garage v2.6+ Built-in WebAdmin | Garage WebUI |
+|------------|--------------------------------|--------------|
+| **S3 Access Key Login (Non-Admin Tenants)** | Admin Token only | Dual mode: **Admin Token** + **S3 Access Key** (permission-aware Read/Write/Owner UI) |
+| **Object Browser, Upload, Download & Sharing** | Not included (Admin API only) | Full paginated object browser (>1,000 items), browser uploads with speed/progress, streaming Range downloads, S3 Object Tagging (`v3.0+`), and encrypted temporary bucket shares |
+| **Million-Scale Recursive Object Search** | Not included | Flat budgeted recursive filename search out of the box + optional persistent **SQLite FTS5** index worker (tested at **100k–1M+ objects across 64k+ directories**, sub-second queries without Elasticsearch/Redis, live S3 auth on every query) |
+| **Destructive-Change Safety Guardrails** | Basic Admin API forms | Expiration Lifecycle rules default `Disabled` with deletion risk confirmation & pre-save snapshot verification; Cluster Layout in-page mutex lock, removed/`Storage→Gateway` diff warnings & stale snapshot blocking; non-destructive S3 CORS merge; `v3.0-beta1` Website 4-path verification |
+| **Garage Version Coverage** | `v2.6.0+` only | Single `:latest` image supports **`v2.1.0 – v2.6.0` & `v3.0.0-beta1`** with automatic version detection and graceful degradation, plus pinned `garage-v*` maintenance branches |
+| **Network & Security Isolation** | Exposed directly on Admin port (`3903`) | Separate BFF/proxy container; S3 users never need access to Admin port `3903`, with server-side S3 endpoint allowlisting (SSRF protection) and single-use download tickets |
+
 ## Garage Version Compatibility, Branches & Docker Tags
 
-Because Garage evolves its Admin API across minor and major releases, **`main` (Docker tag `:latest`) always tracks the latest supported Garage release while maintaining runtime backward compatibility with Garage `v2.1.0 – v2.6.0`**. Previous Garage API generations are also preserved on dedicated maintenance branches (`garage-v*`), Git release tags (`v<garage-version>-YYYYMMDD`), and Docker Hub tags (`leex2019/garage-webui:<tag>`):
+Because Garage evolves its Admin API across minor and major releases, **`main` (Docker tag `:latest`) always tracks the latest supported Garage release while maintaining full runtime backward compatibility with Garage `v2.1.0 – v2.6.0`**. Previous Garage API generations are also preserved on dedicated maintenance branches (`garage-v*`), Git release tags (`v<garage-version>-YYYYMMDD`), and Docker Hub tags (`leex2019/garage-webui:<tag>`):
 
 | Garage Version | Recommended Branch | Git Release Tag | Docker Hub Tag(s) | Admin API & Feature Notes |
 |----------------|--------------------|-----------------|-------------------|---------------------------|
@@ -15,12 +30,19 @@ Because Garage evolves its Admin API across minor and major releases, **`main` (
 | **v2.1.x – v2.2.x** | `garage-v2.1` | `v2.1.0-20261214` | `2.1.0-20261214` | Garage `v2.2.0` has no Admin API v2 schema changes vs `v2.1.0`; includes recursive object search & optional SQLite FTS5 indexing. |
 | **v2.1.0** *(Legacy tag)* | `garage-v2.1` | `v2.1.0-20251211` | `2.1.0-20251211` | Initial Garage `v2.1.0` WebUI release (prior to recursive object search). |
 
-> **Backward Compatibility:** The current `main` / `:latest` build automatically detects the connected Garage node's version via `GetNodeInfo?node=self` (with response-shape fallback) and gracefully degrades newer features when connected to older Garage servers (`v2.1 – v2.6`):
-> - **`v2.1 – v2.2`**: Falls back cleanly from `GetClusterStatistics` / `ListBucketsInfo` / `ListKeysInfo` / Admin CORS & Lifecycle / Website Routing Rules / v3 features.
-> - **`v2.3 – v2.4`**: Uses structured statistics, Admin CORS/Lifecycle, Website Routing Rules, and v2.4 layout stats while falling back from `ListBucketsInfo` / `ListKeysInfo` and hiding v3-only controls.
-> - **`v2.5 – v2.6`**: Uses all v2.5/v2.6 Bulk APIs, resync queue & connection parameters, and cleanly reports `NotImplemented` if Object Tagging is opened.
->
-> Maintenance branches (`garage-v*`) and pinned Docker tags (e.g. `leex2019/garage-webui:2.6.0-20261214`) are provided for production clusters that prefer a frozen, stable release without beta changes.
+### Backward Compatibility & Choosing a Tag
+
+**Is `main` / `:latest` compatible with older Garage versions?**
+**Yes.** The latest WebUI (`main` / `leex2019/garage-webui:latest`) automatically detects the connected node's Garage version via `GetNodeInfo?node=self` (with response-shape fallback) and gracefully adapts at runtime across every Garage release from `v2.1.0` through `v3.0.0-beta1`:
+- **`v2.1 – v2.2`**: Automatically falls back from `GetClusterStatistics`, `ListBucketsInfo`, `ListKeysInfo`, Admin CORS/Lifecycle, Website Routing Rules, and `v3.0` features; recursive search, SQLite indexing, and object browsing work fully.
+- **`v2.3 – v2.4`**: Uses structured cluster/node stats, Admin CORS/Lifecycle, Website Routing Rules, and `v2.4` layout preview/apply stats while falling back from `v2.5` bulk list endpoints and hiding `v3.0`-only panels.
+- **`v2.5 – v2.6`**: Uses all `v2.5/v2.6` server-paginated Bulk APIs, `resyncQueueLen`, and `connectionParameters`; opening Object Tags cleanly reports `NotImplemented` (`v3.0.0+` required).
+- **`v3.0.0-beta1`**: Enables unified `websiteAccess`, read-only Anonymous HTTP Access, Bucket Tags, and S3 Object Tagging.
+
+**Which Docker tag should you pull?**
+- **Manage mixed-version clusters or test `v3.0.0-beta1`**: Use `leex2019/garage-webui:latest` (or pin `leex2019/garage-webui:3.0.0-beta1-20261215`).
+- **Frozen stable production on Garage `v2.5 – v2.6`** *(no `v3.0-beta` changes)*: Pin `leex2019/garage-webui:2.6.0-20261214` (or `garage-v2.5`).
+- **Frozen production on older Garage lines**: Pin the matching release tag (`2.4.1-20261214`, `2.3.0-20261214`, or `2.1.0-20261214`) or checkout the corresponding `garage-v*` branch.
 
 
 ## Quick Start
