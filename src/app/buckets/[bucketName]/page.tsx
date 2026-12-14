@@ -9,6 +9,7 @@ import { Database, Globe, Shield, HardDrive, FolderOpen, Settings } from "lucide
 import Link from "next/link"
 import { formatBytes } from "@/lib/utils"
 import { useAuth } from "@/lib/auth-context"
+import { isBucketWebsiteEnabled } from "@/lib/garage-v30"
 
 export default function BucketPage() {
   const { mode } = useAuth()
@@ -103,8 +104,18 @@ export default function BucketPage() {
                 <Globe className="h-4 w-4 text-muted-foreground" />
             </CardHeader>
             <CardContent>
-                <div className="text-2xl font-bold">{bucket.websiteAccess ? "Enabled" : "Disabled"}</div>
-                <p className="text-xs text-muted-foreground">Static website hosting</p>
+                <div className="text-2xl font-bold">
+                  {isBucketWebsiteEnabled(bucket) ? "Enabled" : "Disabled"}
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  Static website hosting
+                  {Array.isArray(bucket.anonymousAccess?.allowedOperations) &&
+                    bucket.anonymousAccess.allowedOperations.length > 0 && (
+                      <span>
+                        {" "}· {bucket.anonymousAccess.allowedOperations.length} anonymous S3 op(s)
+                      </span>
+                    )}
+                </p>
             </CardContent>
         </Card>
 

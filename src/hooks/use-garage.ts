@@ -73,7 +73,7 @@ export interface HealthStatus {
 }
 
 export interface ClusterStatistics {
-  freeform: string;
+  freeform?: string | null;
   bucketCount?: number | null;
   totalObjectCount?: number | null;
   totalObjectBytes?: number | null;
@@ -98,7 +98,7 @@ export interface NodeTableStats {
 }
 
 export interface NodeStatistics {
-  freeform: string;
+  freeform?: string | null;
   blockManagerStats?: NodeBlockManagerStats | null;
   tableStats?: NodeTableStats[] | null;
 }
@@ -405,7 +405,7 @@ export interface Bucket {
   id: string;
   globalAliases: string[];
   localAliases?: any[];
-  websiteAccess?: boolean;
+  websiteAccess?: boolean | BucketWebsiteAccess;
   created?: string;
   objects?: number | null;
   bytes?: number | null;
@@ -472,9 +472,24 @@ export interface WebsiteConfig {
   routingRules?: WebsiteRoutingRule[] | null;
 }
 
+/** Unified website configuration object returned by Garage v3.0+ in `GetBucketInfo.websiteAccess`. */
+export interface BucketWebsiteAccess {
+  enabled: boolean;
+  indexDocument?: string | null;
+  errorDocument?: string | null;
+  routingRules?: WebsiteRoutingRule[] | null;
+}
+
+/** Bucket-level anonymous HTTP access configuration introduced in Garage v3.0.0-beta1. */
+export interface BucketAnonymousAccess {
+  allowedOperations: string[];
+}
+
 export interface BucketInfo extends Bucket {
-  websiteAccess: boolean;
+  websiteAccess: boolean | BucketWebsiteAccess;
   websiteConfig?: WebsiteConfig | null;
+  anonymousAccess?: BucketAnonymousAccess | null;
+  tags?: Record<string, string> | null;
   corsRules?: CorsRule[] | null;
   lifecycleRules?: LifecycleRule[] | null;
   quotas: {
@@ -656,18 +671,15 @@ export function useDeleteBucket() {
 
 export interface UpdateBucketVariables {
   id: string;
-  websiteAccess?: {
-    enabled: boolean;
-    indexDocument?: string | null;
-    errorDocument?: string | null;
-    routingRules?: WebsiteRoutingRule[] | null;
-  };
+  websiteAccess?: BucketWebsiteAccess;
+  anonymousAccess?: BucketAnonymousAccess | null;
   quotas?: {
     maxSize?: number | null;
     maxObjects?: number | null;
   };
   corsRules?: CorsRule[] | null;
   lifecycleRules?: LifecycleRule[] | null;
+  tags?: Record<string, string> | null;
 }
 
 export function useUpdateBucket() {
@@ -676,9 +688,11 @@ export function useUpdateBucket() {
     mutationFn: (data: UpdateBucketVariables) => {
       const body: Record<string, unknown> = {};
       if (data.websiteAccess !== undefined) body.websiteAccess = data.websiteAccess;
+      if (data.anonymousAccess !== undefined) body.anonymousAccess = data.anonymousAccess;
       if (data.quotas !== undefined) body.quotas = data.quotas;
       if (data.corsRules !== undefined) body.corsRules = data.corsRules;
       if (data.lifecycleRules !== undefined) body.lifecycleRules = data.lifecycleRules;
+      if (data.tags !== undefined) body.tags = data.tags;
       return garageFetch<BucketInfo>(`/v2/UpdateBucket?id=${encodeURIComponent(data.id)}`, {
         method: "POST",
         body: JSON.stringify(body),

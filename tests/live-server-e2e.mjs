@@ -92,6 +92,32 @@ async function startGarageV21TestCluster() {
     [BUCKET_ID_A, new Map()],
     [BUCKET_ID_B, new Map()],
   ]);
+  const objectTagsByBucketId = new Map([
+    [BUCKET_ID_A, new Map()],
+    [BUCKET_ID_B, new Map()],
+  ]);
+  let taggingSupported = true;
+  let bucketAV3State = {
+    id: BUCKET_ID_A,
+    created: "2026-12-13T10:00:00Z",
+    globalAliases: ["backups"],
+    websiteAccess: {
+      enabled: false,
+      indexDocument: "index.html",
+      errorDocument: "404.html",
+      routingRules: [],
+    },
+    anonymousAccess: { allowedOperations: [] },
+    tags: null,
+    quotas: { maxSize: null, maxObjects: null },
+    keys: [],
+    objects: 0,
+    bytes: 0,
+    unfinishedUploads: 0,
+    unfinishedMultipartUploads: 0,
+    unfinishedMultipartUploadParts: 0,
+    unfinishedMultipartUploadBytes: 0,
+  };
 
   const putObj = (bucketId, key, content, etag) => {
     const buf = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
@@ -150,6 +176,96 @@ async function startGarageV21TestCluster() {
       res.end(JSON.stringify({ layoutVersion: 1, nodes: [] }));
       return;
     }
+    if (url.pathname === "/v2/GetNodeInfo") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          success: {
+            node1: {
+              nodeId: "node1",
+              garageVersion: "v3.0.0-beta1",
+              garageFeatures: [],
+              rustVersion: "1.88.0",
+              dbEngine: "lmdb",
+            },
+          },
+          error: {},
+        })
+      );
+      return;
+    }
+    if (url.pathname === "/v2/GetClusterStatistics") {
+      // Exact Garage v3.0.0-beta1 flat GetClusterStatisticsResponse schema (from api.json)
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          bucketCount: 2,
+          dataAvail: 1073741824,
+          metadataAvail: 268435456,
+          incompleteAvailInfo: false,
+          totalObjectCount: 1200,
+          totalObjectBytes: 123456,
+          totalUnfinishedUploads: 0,
+          totalUnfinishedMultipartUploads: 0,
+        })
+      );
+      return;
+    }
+    if (url.pathname === "/v2/GetBucketInfo") {
+      const id = url.searchParams.get("id");
+      const alias = url.searchParams.get("globalAlias");
+      if (id === BUCKET_ID_A || alias === "backups") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(bucketAV3State));
+        return;
+      }
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ code: "NotFound" }));
+      return;
+    }
+    if (url.pathname === "/v2/UpdateBucket" && req.method === "POST") {
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+        if (body.websiteAccess !== undefined) {
+          // Faithfully reproduces Garage v3.0.0-beta1 src/api/admin/bucket.rs:352 quirk:
+          // `let error_document = wa.error_document.or(old_config.index_document.clone());`
+          const oldCfg = bucketAV3State.websiteAccess;
+          bucketAV3State = {
+            ...bucketAV3State,
+            websiteAccess: {
+              enabled: Boolean(body.websiteAccess.enabled),
+              indexDocument:
+                body.websiteAccess.indexDocument ??
+                oldCfg.indexDocument ??
+                (body.websiteAccess.enabled ? "index.html" : null),
+              errorDocument: body.websiteAccess.errorDocument ?? oldCfg.indexDocument ?? null,
+              routingRules: body.websiteAccess.routingRules ?? oldCfg.routingRules,
+            },
+          };
+        }
+        if (body.anonymousAccess !== undefined) {
+          const ops = Array.isArray(body.anonymousAccess?.allowedOperations)
+            ? [...new Set(body.anonymousAccess.allowedOperations)].sort()
+            : [];
+          bucketAV3State = {
+            ...bucketAV3State,
+            anonymousAccess: { allowedOperations: ops },
+          };
+        }
+        if (body.tags !== undefined) {
+          const entries = Object.entries(body.tags || {});
+          bucketAV3State = {
+            ...bucketAV3State,
+            tags: entries.length > 0 ? Object.fromEntries(entries) : null,
+          };
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(bucketAV3State));
+      });
+      return;
+    }
     if (url.pathname === "/v2/GetKeyInfo") {
       const id = url.searchParams.get("id");
       const k = keys.get(id);
@@ -179,16 +295,40 @@ async function startGarageV21TestCluster() {
     const credMatch = auth.match(/Credential=([^/]+)\//);
     const accessKeyId = credMatch?.[1];
     const keyRecord = accessKeyId ? keys.get(accessKeyId) : null;
-    if (!keyRecord) {
-      res.writeHead(403, { "Content-Type": "application/xml" });
-      res.end("<Error><Code>InvalidAccessKeyId</Code><Message>Invalid Access Key</Message></Error>");
-      return;
-    }
 
     const rawPath = url.pathname.replace(/^\/+/, "");
     const firstSlash = rawPath.indexOf("/");
     const bucketName = decodeURIComponent(firstSlash === -1 ? rawPath : rawPath.slice(0, firstSlash));
     const objectKey = firstSlash === -1 ? "" : decodeURIComponent(rawPath.slice(firstSlash + 1));
+
+    // Unauthenticated (anonymous) S3 request handling mirroring Garage v3.0.0-beta1 api_server.rs:214-315 & 427-436
+    if (!auth) {
+      if (bucketName === "backups") {
+        const allowed = bucketAV3State.anonymousAccess?.allowedOperations || [];
+        const isAllowed = (op) => allowed.includes(op) || allowed.includes("*");
+        // Only the 6 ctx.anon read endpoints execute anonymously; Put/Delete/HeadBucket are ALWAYS rejected!
+        if (req.method === "GET" && objectKey && !url.searchParams.has("tagging") && isAllowed("GetObject")) {
+          const obj = objectsByBucketId.get(BUCKET_ID_A).get(objectKey);
+          if (!obj) {
+            res.writeHead(404, { "Content-Type": "application/xml" });
+            res.end("<Error><Code>NoSuchKey</Code></Error>");
+            return;
+          }
+          res.writeHead(200, { "Content-Type": obj.ContentType, ETag: obj.ETag });
+          res.end(obj.Body);
+          return;
+        }
+      }
+      res.writeHead(403, { "Content-Type": "application/xml" });
+      res.end("<Error><Code>AccessDenied</Code><Message>Anonymous access denied</Message></Error>");
+      return;
+    }
+
+    if (!keyRecord) {
+      res.writeHead(403, { "Content-Type": "application/xml" });
+      res.end("<Error><Code>InvalidAccessKeyId</Code><Message>Invalid Access Key</Message></Error>");
+      return;
+    }
 
     const bucketEntry = resolveKeyBucket(accessKeyId, bucketName);
     if (!bucketEntry) {
@@ -269,6 +409,74 @@ async function startGarageV21TestCluster() {
       return;
     }
 
+    // S3 Object Tagging (?tagging) - Garage v3.0.0+ (returns 501 when taggingSupported=false)
+    if (objectKey && url.searchParams.has("tagging")) {
+      if (!taggingSupported) {
+        res.writeHead(501, { "Content-Type": "application/xml" });
+        res.end("<Error><Code>NotImplemented</Code><Message>Object tagging not implemented</Message></Error>");
+        return;
+      }
+      const tagMap = objectTagsByBucketId.get(bucketEntry.id);
+      if (req.method === "GET") {
+        if (!bucketEntry.permissions.read) {
+          res.writeHead(403, { "Content-Type": "application/xml" });
+          res.end("<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>");
+          return;
+        }
+        if (!store.has(objectKey)) {
+          res.writeHead(404, { "Content-Type": "application/xml" });
+          res.end("<Error><Code>NoSuchKey</Code><Message>No Such Key</Message></Error>");
+          return;
+        }
+        const tags = tagMap.get(objectKey) || [];
+        const body = `<?xml version="1.0" encoding="UTF-8"?>
+<Tagging xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <TagSet>${tags.map((t) => `<Tag><Key>${xmlEscape(t.Key)}</Key><Value>${xmlEscape(t.Value)}</Value></Tag>`).join("")}</TagSet>
+</Tagging>`;
+        res.writeHead(200, { "Content-Type": "application/xml" });
+        res.end(body);
+        return;
+      }
+      if (req.method === "PUT") {
+        if (!bucketEntry.permissions.write) {
+          res.writeHead(403, { "Content-Type": "application/xml" });
+          res.end("<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>");
+          return;
+        }
+        if (!store.has(objectKey)) {
+          res.writeHead(404, { "Content-Type": "application/xml" });
+          res.end("<Error><Code>NoSuchKey</Code><Message>No Such Key</Message></Error>");
+          return;
+        }
+        const chunks = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+          const xml = Buffer.concat(chunks).toString("utf8");
+          const tags = [];
+          const re = /<Tag>\s*<Key>([^<]*)<\/Key>\s*<Value>([^<]*)<\/Value>\s*<\/Tag>/g;
+          let m;
+          while ((m = re.exec(xml)) !== null) {
+            tags.push({ Key: m[1], Value: m[2] });
+          }
+          tagMap.set(objectKey, tags);
+          res.writeHead(200);
+          res.end();
+        });
+        return;
+      }
+      if (req.method === "DELETE") {
+        if (!bucketEntry.permissions.write) {
+          res.writeHead(403, { "Content-Type": "application/xml" });
+          res.end("<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>");
+          return;
+        }
+        tagMap.delete(objectKey);
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+    }
+
     if ((req.method === "GET" || req.method === "HEAD") && objectKey) {
       if (!bucketEntry.permissions.read) {
         res.writeHead(403, { "Content-Type": "application/xml" });
@@ -344,6 +552,9 @@ async function startGarageV21TestCluster() {
     },
     restoreAliasA: () => {
       keys.get("GKreadwrite0000000000001").buckets[0].id = BUCKET_ID_A;
+    },
+    setTaggingSupported: (enabled) => {
+      taggingSupported = Boolean(enabled);
     },
     close: async () => {
       await Promise.all([
@@ -742,6 +953,113 @@ async function main() {
       200
     );
     console.log("  PASS: Admin-only search-index-refresh & Read-Only mark-dirty 403");
+
+    // 9. Garage v3.0.0-beta1 Object Tagging & Admin API contract checks
+    const tagKey = "REPORT.txt";
+    const getEmptyTags = await postS3({ action: "getObjectTagging", config: rwConfig, params: { bucket: "backups", key: tagKey } });
+    assert.equal(getEmptyTags.status, 200);
+    assert.deepEqual((await getEmptyTags.json()).tags, []);
+
+    const putTags = await postS3({
+      action: "putObjectTagging",
+      config: rwConfig,
+      params: {
+        bucket: "backups",
+        key: tagKey,
+        tags: [
+          { Key: "env", Value: "prod" },
+          { Key: "empty", Value: "" },
+        ],
+      },
+    });
+    assert.equal(putTags.status, 200);
+
+    const getTags = await postS3({ action: "getObjectTagging", config: rwConfig, params: { bucket: "backups", key: tagKey } });
+    assert.equal(getTags.status, 200);
+    assert.deepEqual((await getTags.json()).tags, [
+      { Key: "env", Value: "prod" },
+      { Key: "empty", Value: "" },
+    ]);
+
+    // Validation & Read-only enforcement
+    const badTags = await postS3({
+      action: "putObjectTagging",
+      config: rwConfig,
+      params: {
+        bucket: "backups",
+        key: tagKey,
+        tags: [
+          { Key: "dup", Value: "1" },
+          { Key: "dup", Value: "2" },
+        ],
+      },
+    });
+    assert.equal(badTags.status, 400);
+
+    const roPutTags = await postS3({
+      action: "putObjectTagging",
+      config: roConfig,
+      params: { bucket: "backups", key: tagKey, tags: [{ Key: "x", Value: "1" }] },
+    });
+    assert.equal(roPutTags.status, 403);
+
+    const delTags = await postS3({ action: "deleteObjectTagging", config: rwConfig, params: { bucket: "backups", key: tagKey } });
+    assert.equal(delTags.status, 200);
+    const getAfterDel = await postS3({ action: "getObjectTagging", config: rwConfig, params: { bucket: "backups", key: tagKey } });
+    assert.deepEqual((await getAfterDel.json()).tags, []);
+
+    // Older Garage v2.x NotImplemented -> clean HTTP 501 + NOT_IMPLEMENTED
+    cluster.setTaggingSupported(false);
+    const notImplRes = await postS3({ action: "getObjectTagging", config: rwConfig, params: { bucket: "backups", key: tagKey } });
+    assert.equal(notImplRes.status, 501);
+    assert.equal((await notImplRes.json()).code, "NOT_IMPLEMENTED");
+    cluster.setTaggingSupported(true);
+
+    // Garage v3.0.0-beta1 Admin API proxy contract validated directly against api.json OpenAPI schema!
+    const apiSpec = JSON.parse(fs.readFileSync(path.join(process.cwd(), "api.json"), "utf8"));
+    const statsRequired = apiSpec.components.schemas.GetClusterStatisticsResponse.required;
+    const statsRes = await fetch(`${baseUrl}/api/garage/v2/GetClusterStatistics`, {
+      headers: { Authorization: `Bearer ${cluster.adminToken}` },
+    });
+    assert.equal(statsRes.status, 200);
+    const statsBody = await statsRes.json();
+    assert.equal(statsBody.freeform, undefined);
+    for (const reqField of statsRequired) {
+      assert.ok(Object.hasOwn(statsBody, reqField), `Missing required GetClusterStatisticsResponse field: ${reqField}`);
+    }
+    assert.equal(statsBody.bucketCount, 2);
+    assert.equal(statsBody.totalObjectCount, 1200);
+    assert.equal(statsBody.totalObjectBytes, 123456);
+
+    // Website disable preserving non-null errorDocument even under beta1 bucket.rs:352 quirk
+    const updV3Res = await fetch(`${baseUrl}/api/garage/v2/UpdateBucket?id=${encodeURIComponent(cluster.bucketIdA)}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${cluster.adminToken}`,
+      },
+      body: JSON.stringify({
+        websiteAccess: { enabled: false, indexDocument: "index.html", errorDocument: "404.html" },
+        anonymousAccess: { allowedOperations: ["GetObject", "HeadObject"] },
+        tags: { env: "prod", team: "backup" },
+      }),
+    });
+    assert.equal(updV3Res.status, 200);
+    const updV3Body = await updV3Res.json();
+    assert.deepEqual(updV3Body.anonymousAccess, { allowedOperations: ["GetObject", "HeadObject"] });
+    assert.deepEqual(updV3Body.tags, { env: "prod", team: "backup" });
+    assert.equal(updV3Body.websiteAccess.enabled, false);
+    assert.equal(updV3Body.websiteAccess.errorDocument, "404.html");
+
+    // Verify unauthenticated anonymous S3 behavior: GetObject ALLOWED, PutObject & HeadBucket REJECTED
+    const anonGet = await fetch(`${cluster.s3Endpoint}/backups/REPORT.txt`);
+    assert.equal(anonGet.status, 200);
+    assert.equal(await anonGet.text(), "root report content");
+    const anonPut = await fetch(`${cluster.s3Endpoint}/backups/anon-write.txt`, { method: "PUT", body: "blocked" });
+    assert.equal(anonPut.status, 403);
+    const anonHeadBucket = await fetch(`${cluster.s3Endpoint}/backups`, { method: "HEAD" });
+    assert.equal(anonHeadBucket.status, 403);
+    console.log("  PASS: Garage v3.0.0-beta1 Object Tagging (200/400/403/501), OpenAPI-verified stats, Website quirk & Anonymous S3 read/write boundaries");
 
     console.log("\nALL LIVE END-TO-END TESTS PASSED!");
   } finally {

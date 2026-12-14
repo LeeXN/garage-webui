@@ -333,13 +333,13 @@ export function isGarageV21OrV22(version?: string | null): boolean {
 }
 
 /**
- * Matches Garage v2.3.x – v2.x Admin API v2 line. Intentionally excludes Garage v3.0+
- * because v3 introduces breaking Admin API changes tracked separately in Issue #5.
+ * Matches Garage v2.3.x – v2.x and v3.x Admin API v2 line (Admin CORS, Lifecycle,
+ * Website Routing Rules, and structured cluster/node statistics).
  */
 export function isGarageV23Line(version?: string | null): boolean {
   const parsed = parseGarageVersion(version);
   if (!parsed) return false;
-  return parsed.major === 2 && parsed.minor >= 3;
+  return (parsed.major === 3 && parsed.minor === 0) || (parsed.major === 2 && parsed.minor >= 3);
 }
 
 export interface GarageAdminCapabilities {
@@ -347,11 +347,14 @@ export interface GarageAdminCapabilities {
   supportsAdminLifecycle: boolean;
   supportsWebsiteRoutingRules: boolean;
   supportsStructuredStats: boolean;
+  supportsAnonymousAccess: boolean;
+  supportsBucketTags: boolean;
+  websitePreservesConfigOnDisable: boolean;
   knownVersion: string | null;
 }
 
 /**
- * Determines Admin API v2.3+ capability using the responding Admin API node's version
+ * Determines Admin API v2.3+ / v3.0+ capability using the responding Admin API node's version
  * (`GetNodeInfo?node=self`) as the authoritative source. Only falls back to bucket response
  * fields when `selfNodeVersion` is unavailable.
  */
@@ -365,25 +368,38 @@ export function detectGarageAdminCapabilities(params: {
 
   if (parsedSelf) {
     const v23 = isGarageV23Line(trimmedSelf);
+    const v30 = parsedSelf.major === 3 && parsedSelf.minor === 0;
     return {
       supportsAdminCors: v23,
       supportsAdminLifecycle: v23,
       supportsWebsiteRoutingRules: v23,
       supportsStructuredStats: v23,
+      supportsAnonymousAccess: v30,
+      supportsBucketTags: v30,
+      websitePreservesConfigOnDisable: v30,
       knownVersion: trimmedSelf,
     };
   }
 
   // Fallback only when self node version could not be retrieved
-  const bucketHasV23Fields =
+  const bucketHasV3Fields =
     params.bucket != null &&
-    ("corsRules" in params.bucket || "lifecycleRules" in params.bucket);
+    ("anonymousAccess" in params.bucket ||
+      "tags" in params.bucket ||
+      (typeof params.bucket.websiteAccess === "object" && params.bucket.websiteAccess !== null));
+  const bucketHasV23Fields =
+    bucketHasV3Fields ||
+    (params.bucket != null &&
+      ("corsRules" in params.bucket || "lifecycleRules" in params.bucket));
 
   return {
     supportsAdminCors: bucketHasV23Fields,
     supportsAdminLifecycle: bucketHasV23Fields,
     supportsWebsiteRoutingRules: bucketHasV23Fields,
     supportsStructuredStats: false,
+    supportsAnonymousAccess: bucketHasV3Fields,
+    supportsBucketTags: bucketHasV3Fields,
+    websitePreservesConfigOnDisable: bucketHasV3Fields,
     knownVersion: null,
   };
 }

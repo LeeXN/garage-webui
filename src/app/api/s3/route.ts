@@ -10,6 +10,9 @@ import {
     ListBucketsCommand,
     CreateBucketCommand,
     HeadObjectCommand,
+    GetObjectTaggingCommand,
+    PutObjectTaggingCommand,
+    DeleteObjectTaggingCommand,
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import {
@@ -41,7 +44,22 @@ import {
 } from "@/lib/search-index";
 import { mergeS3WebUploadCorsRules } from "@/lib/garage-v23";
 import { enrichS3BucketStats } from "@/lib/garage-v25";
+import { normalizeObjectTagsInput } from "@/lib/garage-v30";
 import { createDownloadTicket } from "@/lib/download-ticket";
+
+function isNotImplementedS3Error(error: unknown): boolean {
+    if (!error || typeof error !== "object") return false;
+    const err = error as {
+        name?: string;
+        Code?: string;
+        $metadata?: { httpStatusCode?: number };
+    };
+    return (
+        err.$metadata?.httpStatusCode === 501 ||
+        err.name === "NotImplemented" ||
+        err.Code === "NotImplemented"
+    );
+}
 
 const PRIVATE_NO_STORE = {
     "Cache-Control": "private, no-store",
@@ -944,6 +962,123 @@ export async function POST(req: NextRequest) {
                     } else {
                         throw e;
                     }
+                }
+                break;
+            }
+
+            case "getObjectTagging": {
+                if (typeof params.bucket !== "string" || !params.bucket.trim() || typeof params.key !== "string" || params.key.length === 0) {
+                    return NextResponse.json(
+                        { error: "Missing bucket or object key" },
+                        { status: 400, headers: PRIVATE_NO_STORE }
+                    );
+                }
+                const signal = AbortSignal.any([req.signal, AbortSignal.timeout(getAuthTimeoutMs())]);
+                try {
+                    const tagRes = await client.send(
+                        new GetObjectTaggingCommand({
+                            Bucket: params.bucket,
+                            Key: params.key,
+                        }),
+                        { abortSignal: signal }
+                    );
+                    const tags = (tagRes.TagSet ?? [])
+                        .map((t) => ({ Key: t.Key ?? "", Value: t.Value ?? "" }))
+                        .filter((t) => t.Key.length > 0);
+                    result = { tags };
+                } catch (e: unknown) {
+                    if (isNotImplementedS3Error(e)) {
+                        return NextResponse.json(
+                            {
+                                error: "Object tagging is not supported by this Garage server (requires Garage v3.0.0+).",
+                                code: "NOT_IMPLEMENTED",
+                            },
+                            { status: 501, headers: PRIVATE_NO_STORE }
+                        );
+                    }
+                    throw e;
+                }
+                break;
+            }
+
+            case "putObjectTagging": {
+                if (typeof params.bucket !== "string" || !params.bucket.trim() || typeof params.key !== "string" || params.key.length === 0) {
+                    return NextResponse.json(
+                        { error: "Missing bucket or object key" },
+                        { status: 400, headers: PRIVATE_NO_STORE }
+                    );
+                }
+                const parsed = normalizeObjectTagsInput(params.tags);
+                if (!parsed.ok) {
+                    return NextResponse.json(
+                        { error: parsed.error },
+                        { status: 400, headers: PRIVATE_NO_STORE }
+                    );
+                }
+                const signal = AbortSignal.any([req.signal, AbortSignal.timeout(getAuthTimeoutMs())]);
+                try {
+                    if (parsed.tags.length === 0) {
+                        await client.send(
+                            new DeleteObjectTaggingCommand({
+                                Bucket: params.bucket,
+                                Key: params.key,
+                            }),
+                            { abortSignal: signal }
+                        );
+                    } else {
+                        await client.send(
+                            new PutObjectTaggingCommand({
+                                Bucket: params.bucket,
+                                Key: params.key,
+                                Tagging: { TagSet: parsed.tags },
+                            }),
+                            { abortSignal: signal }
+                        );
+                    }
+                    result = { success: true, tags: parsed.tags };
+                } catch (e: unknown) {
+                    if (isNotImplementedS3Error(e)) {
+                        return NextResponse.json(
+                            {
+                                error: "Object tagging is not supported by this Garage server (requires Garage v3.0.0+).",
+                                code: "NOT_IMPLEMENTED",
+                            },
+                            { status: 501, headers: PRIVATE_NO_STORE }
+                        );
+                    }
+                    throw e;
+                }
+                break;
+            }
+
+            case "deleteObjectTagging": {
+                if (typeof params.bucket !== "string" || !params.bucket.trim() || typeof params.key !== "string" || params.key.length === 0) {
+                    return NextResponse.json(
+                        { error: "Missing bucket or object key" },
+                        { status: 400, headers: PRIVATE_NO_STORE }
+                    );
+                }
+                const signal = AbortSignal.any([req.signal, AbortSignal.timeout(getAuthTimeoutMs())]);
+                try {
+                    await client.send(
+                        new DeleteObjectTaggingCommand({
+                            Bucket: params.bucket,
+                            Key: params.key,
+                        }),
+                        { abortSignal: signal }
+                    );
+                    result = { success: true, tags: [] };
+                } catch (e: unknown) {
+                    if (isNotImplementedS3Error(e)) {
+                        return NextResponse.json(
+                            {
+                                error: "Object tagging is not supported by this Garage server (requires Garage v3.0.0+).",
+                                code: "NOT_IMPLEMENTED",
+                            },
+                            { status: 501, headers: PRIVATE_NO_STORE }
+                        );
+                    }
+                    throw e;
                 }
                 break;
             }
