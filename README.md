@@ -38,6 +38,8 @@ docker run -itd \
 
 ### Local Development
 
+> **Prerequisite:** Node.js **24+** is required (uses built-in `node:sqlite` with FTS5).
+
 1. Install dependencies:
    ```bash
    make install
@@ -65,10 +67,77 @@ The application can be configured using environment variables:
 
 | Variable | Description | Required |
 |----------|-------------|----------|
-| `GARAGE_ADMIN_TOKEN` | The admin token for your Garage instance. Required for Admin features. | Yes (for Admin) |
+| `GARAGE_ADMIN_TOKEN` | The admin token for your Garage instance. Required for Admin features and resolving physical bucket IDs for search indexing. | Yes (for Admin) |
 | `GARAGE_API_BASE_URL` | The URL of your Garage Admin API (e.g., `http://localhost:3903`). | Yes |
-| `S3_API_ENDPOINT` | The S3 API endpoint (e.g., `http://localhost:3900`). Used for proxying S3 requests. | Yes |
-| `SHARE_ENCRYPTION_SECRET` | A secret string used to encrypt share tokens. Should be a long, random string. | No (Defaults to dev secret) |
+| `S3_API_ENDPOINT` | The S3 API endpoint (e.g., `http://localhost:3900`). Used for S3 operations and endpoint allowlisting. | Yes |
+| `ALLOWED_S3_ENDPOINTS` | Optional comma-separated list of additional trusted S3 endpoint origins allowed for proxy/API requests. | No |
+| `SHARE_ENCRYPTION_SECRET` | A secret string used to encrypt share tokens and sign search cursors. Should be a long, random string. | No (Defaults to dev secret) |
+| `SEARCH_INDEX_ENABLED` | Set to `true` to enable optional per-bucket SQLite FTS5 search indexes. | No (`false`) |
+| `SEARCH_INDEX_DIR` | Persistent directory where per-bucket SQLite search indexes are stored. | No (`/data/search-index`) |
+| `SEARCH_INDEX_CONFIG_FILE` | Path to JSON config file specifying buckets and read-only keys for the background index worker. | No |
+| `SEARCH_INDEX_REFRESH_INTERVAL` | Default refresh interval in seconds for indexed buckets. | No (`3600`) |
+| `SEARCH_INDEX_MAX_STALE_SECONDS` | Max age in seconds before an index is considered stale and falls back to live scan. | No (`7200`) |
+| `SEARCH_INDEX_LIST_REQUESTS_PER_SECOND` | Rate limit for background `ListObjectsV2` requests during index builds. | No (`5`) |
+| `SEARCH_SCAN_MAX_PAGES_PER_REQUEST` | Max S3 pages scanned per live-scan HTTP request. | No (`10`) |
+| `SEARCH_SCAN_TIMEOUT_MS` | Time budget in milliseconds per live-scan HTTP request. | No (`5000`) |
+
+### Recursive Object Search & Optional SQLite Index
+
+The Bucket Browser includes recursive filename search (case-insensitive substring matching, scoped to either the entire bucket or the current folder, with direct streaming downloads):
+
+- **Default (Live Scan)**: Works out of the box for any bucket using budgeted, flat `ListObjectsV2` pagination with signed continuation cursors.
+- **Optional Persistent SQLite FTS5 Index** (recommended for buckets with 100k–1M+ objects): Run the bundled standalone index worker (`node scripts/index-worker.mjs`) sharing the `SEARCH_INDEX_DIR` volume and a read-only `SEARCH_INDEX_CONFIG_FILE`.
+
+> **Security & Deployment Constraints for Persistent Indexing:**
+> - **Single-Cluster Endpoint Alignment**: `GARAGE_API_BASE_URL` (Admin API) and `S3_API_ENDPOINT` (internal S3 API) configured on both WebUI and `index-worker` must point to the **same** Garage cluster. Always configure `S3_API_ENDPOINT` explicitly when enabling indexing, and do not allow WebUI or worker to fall back to arbitrary client-supplied endpoints.
+> - **Dedicated Single-Bucket Read-Only Keys**: Each indexed bucket in `SEARCH_INDEX_CONFIG_FILE` must use its own dedicated Access Key granted **only** `read` permission on that single physical `bucketId` (no `write`, `owner`, or `createBucket` permissions, and no read access to other buckets). Do not broaden a worker key's permissions while indexing is active; the worker refuses to build if any of these checks fail.
+
+```json
+{
+  "buckets": [
+    {
+      "bucketId": "<64-char-physical-bucket-id>",
+      "bucketName": "backups",
+      "accessKeyId": "<read-only-key-id>",
+      "secretAccessKey": "<read-only-secret>",
+      "refreshIntervalSeconds": 3600,
+      "enabled": true
+    }
+  ]
+}
+```
+
+Example Docker Compose snippet:
+
+```yaml
+services:
+  garage-webui:
+    image: leex2019/garage-webui:latest
+    environment:
+      GARAGE_API_BASE_URL: http://garage:3903
+      GARAGE_ADMIN_TOKEN: ${GARAGE_ADMIN_TOKEN}
+      S3_API_ENDPOINT: http://garage:3900
+      SEARCH_INDEX_ENABLED: "true"
+      SEARCH_INDEX_DIR: /data/search-index
+      SEARCH_INDEX_CONFIG_FILE: /run/secrets/search-index.json
+    volumes:
+      - ./search-index:/data/search-index
+      - ./search-index.json:/run/secrets/search-index.json:ro
+
+  garage-search-worker:
+    image: leex2019/garage-webui:latest
+    command: ["node", "scripts/index-worker.mjs"]
+    environment:
+      GARAGE_API_BASE_URL: http://garage:3903
+      GARAGE_ADMIN_TOKEN: ${GARAGE_ADMIN_TOKEN}
+      S3_API_ENDPOINT: http://garage:3900
+      SEARCH_INDEX_ENABLED: "true"
+      SEARCH_INDEX_DIR: /data/search-index
+      SEARCH_INDEX_CONFIG_FILE: /run/secrets/search-index.json
+    volumes:
+      - ./search-index:/data/search-index
+      - ./search-index.json:/run/secrets/search-index.json:ro
+```
 
 ## Features
 

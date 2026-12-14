@@ -25,13 +25,10 @@ async function handler(req: NextRequest, { params }: { params: Promise<{ path: s
       headers.set('Authorization', `Bearer ${process.env.GARAGE_METRICS_TOKEN}`);
   }
   
-  // Debug log for Auth header
+  // Redacted presence log (never log token characters)
   const auth = headers.get('Authorization');
-  if (auth) {
-      console.log(`Authorization header present. Length: ${auth.length}`);
-      console.log('Value start:', auth.substring(0, 50));
-  } else {
-      console.log('Authorization header MISSING');
+  if (!auth) {
+      console.warn(`Proxying ${req.method} /${path} without Authorization header`);
   }
 
   // Remove headers that might cause issues
