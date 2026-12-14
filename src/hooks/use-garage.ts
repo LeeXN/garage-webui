@@ -869,6 +869,7 @@ export function useApplyClusterLayout() {
         queryClient.invalidateQueries({ queryKey: ["layout"] }),
         queryClient.invalidateQueries({ queryKey: ["status"] }),
         queryClient.invalidateQueries({ queryKey: ["health"] }),
+        queryClient.invalidateQueries({ queryKey: ["node-statistics"] }),
       ]);
     },
   });
@@ -894,15 +895,18 @@ export function useUpdateNodeRole() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (data: { id: string, zone?: string, capacity?: number | null, tags?: string[], remove?: boolean }) => {
-      return garageFetch(`/v2/UpdateClusterLayout`, {
+      return garageFetch<ClusterLayout>(`/v2/UpdateClusterLayout`, {
         method: "POST",
         body: JSON.stringify({
           roles: [data]
         }),
       });
     },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["layout"] });
+    onSuccess: async (data) => {
+      if (data) {
+        queryClient.setQueryData(["layout"], data);
+      }
+      await queryClient.invalidateQueries({ queryKey: ["layout"] });
     },
   });
 }

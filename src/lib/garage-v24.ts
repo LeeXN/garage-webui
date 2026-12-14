@@ -20,6 +20,28 @@ export function hasStagedLayoutChanges(layout?: ClusterLayout | null): boolean {
   return roleChanges > 0 || hasParamChange;
 }
 
+/**
+ * Human-readable summary for the Cluster Layout Version card, handling role changes,
+ * layout parameter changes, or both without showing "0 role change(s) staged".
+ */
+export function formatStagedLayoutSummary(layout?: ClusterLayout | null): string {
+  if (!layout) return "No staged changes";
+  const roleCount = Array.isArray(layout.stagedRoleChanges)
+    ? layout.stagedRoleChanges.length
+    : 0;
+  const hasParamChange = layout.stagedParameters != null;
+  if (roleCount > 0 && hasParamChange) {
+    return `${roleCount} role change(s) & parameters staged`;
+  }
+  if (roleCount > 0) {
+    return `${roleCount} role change(s) staged`;
+  }
+  if (hasParamChange) {
+    return "Layout parameters staged";
+  }
+  return "No staged changes";
+}
+
 export function isPreviewLayoutError(
   res: PreviewClusterLayoutResponse | null | undefined
 ): res is { error: string } {
@@ -85,10 +107,18 @@ export interface PartitionUsageSummary {
 export function computePartitionUsage(
   partition?: DiskPartitionSpace | null
 ): PartitionUsageSummary | null {
-  if (!partition || typeof partition.total !== "number" || partition.total <= 0) {
+  if (
+    !partition ||
+    typeof partition.total !== "number" ||
+    !Number.isFinite(partition.total) ||
+    partition.total <= 0 ||
+    typeof partition.available !== "number" ||
+    !Number.isFinite(partition.available) ||
+    partition.available < 0
+  ) {
     return null;
   }
-  const available = Math.max(0, Math.min(partition.total, partition.available ?? 0));
+  const available = Math.max(0, Math.min(partition.total, partition.available));
   const used = Math.max(0, partition.total - available);
   const usedPercent = (used / partition.total) * 100;
   return { total: partition.total, available, used, usedPercent };
@@ -114,9 +144,133 @@ export function isZeroPermissionAliasedBucket(entry?: {
   return !perms?.read && !perms?.write && !perms?.owner;
 }
 
+export type StagedRoleChangeKind = "added" | "modified" | "removed";
+
+export interface StagedRoleDiffItem {
+  id: string;
+  kind: StagedRoleChangeKind;
+  previousZone: string | null;
+  nextZone: string | null;
+  previousCapacity: number | null;
+  nextCapacity: number | null;
+  previousTags: string[];
+  nextTags: string[];
+}
+
+export interface StagedLayoutDiffSummary {
+  currentVersion: number;
+  nextVersion: number;
+  items: StagedRoleDiffItem[];
+  addedCount: number;
+  modifiedCount: number;
+  removedCount: number;
+  hasParameterChanges: boolean;
+}
+
+/**
+ * Builds a structured diff of staged role and parameter changes relative to the active layout
+ * so operators can explicitly review added, modified, and removed storage nodes before applying.
+ */
+export function summarizeStagedLayoutDiff(
+  layout?: ClusterLayout | null
+): StagedLayoutDiffSummary {
+  const currentVersion = layout?.version ?? 0;
+  const rolesById = new Map(
+    (Array.isArray(layout?.roles) ? layout.roles : []).map((r) => [String(r.id), r])
+  );
+  const stagedChanges = Array.isArray(layout?.stagedRoleChanges)
+    ? layout.stagedRoleChanges
+    : [];
+
+  const items: StagedRoleDiffItem[] = [];
+  let addedCount = 0;
+  let modifiedCount = 0;
+  let removedCount = 0;
+
+  for (const change of stagedChanges) {
+    const id = String(change.id);
+    const existing = rolesById.get(id);
+    if (change.remove) {
+      removedCount += 1;
+      items.push({
+        id,
+        kind: "removed",
+        previousZone: existing?.zone ?? null,
+        nextZone: null,
+        previousCapacity: existing?.capacity ?? null,
+        nextCapacity: null,
+        previousTags: Array.isArray(existing?.tags) ? [...existing.tags] : [],
+        nextTags: [],
+      });
+    } else if (!existing) {
+      addedCount += 1;
+      items.push({
+        id,
+        kind: "added",
+        previousZone: null,
+        nextZone: change.zone ?? null,
+        previousCapacity: null,
+        nextCapacity: change.capacity ?? null,
+        previousTags: [],
+        nextTags: Array.isArray(change.tags) ? [...change.tags] : [],
+      });
+    } else {
+      modifiedCount += 1;
+      items.push({
+        id,
+        kind: "modified",
+        previousZone: existing.zone ?? null,
+        nextZone: change.zone ?? existing.zone ?? null,
+        previousCapacity: existing.capacity ?? null,
+        nextCapacity:
+          change.capacity !== undefined ? change.capacity : (existing.capacity ?? null),
+        previousTags: Array.isArray(existing.tags) ? [...existing.tags] : [],
+        nextTags: Array.isArray(change.tags)
+          ? [...change.tags]
+          : Array.isArray(existing.tags)
+            ? [...existing.tags]
+            : [],
+      });
+    }
+  }
+
+  // Order: removed first (highest operational risk), then modified, then added
+  const rank: Record<StagedRoleChangeKind, number> = {
+    removed: 0,
+    modified: 1,
+    added: 2,
+  };
+  items.sort((a, b) => rank[a.kind] - rank[b.kind] || a.id.localeCompare(b.id));
+
+  return {
+    currentVersion,
+    nextVersion: currentVersion + 1,
+    items,
+    addedCount,
+    modifiedCount,
+    removedCount,
+    hasParameterChanges: layout?.stagedParameters != null,
+  };
+}
+
+function canonicalizeJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeJsonValue);
+  }
+  if (value && typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(obj).sort()) {
+      sorted[key] = canonicalizeJsonValue(obj[key]);
+    }
+    return sorted;
+  }
+  return value;
+}
+
 /**
  * Produces a deterministic snapshot of staged layout changes (role changes + staged parameters)
- * so we can detect if another admin modified/reverted staged changes between Preview and Apply.
+ * so we can detect if another admin modified/reverted staged changes between Preview and Apply/Revert.
  */
 export function serializeStagedLayoutSnapshot(layout?: ClusterLayout | null): string {
   const roles = Array.isArray(layout?.stagedRoleChanges)
@@ -130,8 +284,142 @@ export function serializeStagedLayoutSnapshot(layout?: ClusterLayout | null): st
         }))
         .sort((a, b) => a.id.localeCompare(b.id))
     : [];
-  const params = layout?.stagedParameters ?? null;
+  const params = canonicalizeJsonValue(layout?.stagedParameters ?? null);
   return JSON.stringify({ roles, params });
+}
+
+function serializeNormalizedRoles(
+  roles: Array<{ id: string; zone?: string | null; capacity?: number | null; tags?: string[] | null }>
+): string {
+  return JSON.stringify(
+    [...roles]
+      .map((r) => ({
+        id: String(r.id),
+        zone: r.zone ?? "",
+        capacity: r.capacity ?? null,
+        tags: Array.isArray(r.tags) ? [...r.tags] : [],
+      }))
+      .sort((a, b) => a.id.localeCompare(b.id))
+  );
+}
+
+/**
+ * Checks whether a preview response's `newLayout` matches the expected version and resulting
+ * role assignments computed from `beforeLayout.roles` + `beforeLayout.stagedRoleChanges`.
+ */
+export function doesPreviewNewLayoutMatchStaged(
+  beforeLayout: ClusterLayout,
+  newLayout: ClusterLayout
+): boolean {
+  if (newLayout.version !== beforeLayout.version + 1) {
+    return false;
+  }
+
+  const expectedById = new Map<
+    string,
+    { id: string; zone: string; capacity: number | null; tags: string[] }
+  >();
+  for (const r of Array.isArray(beforeLayout.roles) ? beforeLayout.roles : []) {
+    expectedById.set(String(r.id), {
+      id: String(r.id),
+      zone: r.zone ?? "",
+      capacity: r.capacity ?? null,
+      tags: Array.isArray(r.tags) ? [...r.tags] : [],
+    });
+  }
+
+  for (const change of Array.isArray(beforeLayout.stagedRoleChanges)
+    ? beforeLayout.stagedRoleChanges
+    : []) {
+    const id = String(change.id);
+    if (change.remove) {
+      expectedById.delete(id);
+    } else {
+      const existing = expectedById.get(id);
+      expectedById.set(id, {
+        id,
+        zone: change.zone ?? existing?.zone ?? "",
+        capacity:
+          change.capacity !== undefined ? change.capacity : (existing?.capacity ?? null),
+        tags: Array.isArray(change.tags)
+          ? [...change.tags]
+          : existing
+            ? [...existing.tags]
+            : [],
+      });
+    }
+  }
+
+  const expectedRoles = Array.from(expectedById.values());
+  const actualRoles = Array.isArray(newLayout.roles) ? newLayout.roles : [];
+  return serializeNormalizedRoles(expectedRoles) === serializeNormalizedRoles(actualRoles);
+}
+
+export type VerifiedLayoutPreviewOutcome =
+  | {
+      status: "ok";
+      response: PreviewClusterLayoutResponse;
+      baselineVersion: number;
+      stagedSnapshot: string;
+      stagedDiff: StagedLayoutDiffSummary;
+      latestLayout: ClusterLayout;
+    }
+  | { status: "empty"; latestLayout: ClusterLayout }
+  | { status: "stale"; reason: string; latestLayout: ClusterLayout };
+
+/**
+ * Generates a verified layout preview by capturing the staged snapshot before Preview,
+ * verifying the returned `newLayout` matches the staged roles, and re-fetching the layout
+ * after Preview to reject concurrent staged modifications under the same layout version.
+ */
+export async function executeVerifiedLayoutPreview(params: {
+  fetchLatestLayout: () => Promise<ClusterLayout>;
+  previewClusterLayout: () => Promise<PreviewClusterLayoutResponse>;
+}): Promise<VerifiedLayoutPreviewOutcome> {
+  const beforeLayout = await params.fetchLatestLayout();
+  if (!hasStagedLayoutChanges(beforeLayout)) {
+    return { status: "empty", latestLayout: beforeLayout };
+  }
+
+  const baselineVersion = beforeLayout.version;
+  const stagedSnapshot = serializeStagedLayoutSnapshot(beforeLayout);
+  const stagedDiff = summarizeStagedLayoutDiff(beforeLayout);
+
+  const response = await params.previewClusterLayout();
+  const afterLayout = await params.fetchLatestLayout();
+
+  if (
+    afterLayout.version !== baselineVersion ||
+    serializeStagedLayoutSnapshot(afterLayout) !== stagedSnapshot
+  ) {
+    return {
+      status: "stale",
+      reason:
+        "Staged cluster layout changed while generating preview. Latest layout has been reloaded — please preview again.",
+      latestLayout: afterLayout,
+    };
+  }
+
+  if (
+    !isPreviewLayoutError(response) &&
+    !doesPreviewNewLayoutMatchStaged(beforeLayout, response.newLayout)
+  ) {
+    return {
+      status: "stale",
+      reason:
+        "Preview result did not match the current staged cluster layout. Please preview again.",
+      latestLayout: afterLayout,
+    };
+  }
+
+  return {
+    status: "ok",
+    response,
+    baselineVersion,
+    stagedSnapshot,
+    stagedDiff,
+    latestLayout: afterLayout,
+  };
 }
 
 export type VerifiedLayoutApplyOutcome =
@@ -201,4 +489,49 @@ export async function executeVerifiedLayoutApply(params: {
 
   const result = await params.applyClusterLayout(params.expectedCurrentVersion + 1);
   return { status: "ok", result };
+}
+
+export type VerifiedLayoutRevertOutcome =
+  | { status: "ok"; layout: ClusterLayout }
+  | { status: "stale"; reason: string; latestLayout: ClusterLayout };
+
+/**
+ * Re-fetches the latest cluster layout before calling RevertClusterLayout so an operator
+ * does not blindly revert newer staged changes created by another session.
+ */
+export async function executeVerifiedLayoutRevert(params: {
+  expectedCurrentVersion: number;
+  expectedStagedSnapshot: string;
+  fetchLatestLayout: () => Promise<ClusterLayout>;
+  revertClusterLayout: () => Promise<ClusterLayout>;
+}): Promise<VerifiedLayoutRevertOutcome> {
+  const latestLayout = await params.fetchLatestLayout();
+
+  if (latestLayout.version !== params.expectedCurrentVersion) {
+    return {
+      status: "stale",
+      reason: `Cluster layout version changed from v${params.expectedCurrentVersion} to v${latestLayout.version}. Latest layout has been reloaded — please review before reverting.`,
+      latestLayout,
+    };
+  }
+
+  if (!hasStagedLayoutChanges(latestLayout)) {
+    return {
+      status: "stale",
+      reason: "Staged layout changes were already applied or reverted by another session.",
+      latestLayout,
+    };
+  }
+
+  if (serializeStagedLayoutSnapshot(latestLayout) !== params.expectedStagedSnapshot) {
+    return {
+      status: "stale",
+      reason:
+        "Staged layout changes were modified by another session. Latest layout has been reloaded — please review before reverting.",
+      latestLayout,
+    };
+  }
+
+  const layout = await params.revertClusterLayout();
+  return { status: "ok", layout };
 }

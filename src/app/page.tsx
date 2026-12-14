@@ -265,7 +265,7 @@ export default function Dashboard() {
                   <TableCell>{node.dataPartition ? formatBytes(fsUsed) : "-"}</TableCell>
                   <TableCell>
                     {node.dataPartition ? formatBytes(displayAvailable) : "-"}
-                    {node.metadataPartition && (
+                    {node.metadataPartition && typeof node.metadataPartition.available === "number" && (
                       <div className="text-[11px] text-muted-foreground">
                         Meta: {formatBytes(node.metadataPartition.available)} free
                       </div>

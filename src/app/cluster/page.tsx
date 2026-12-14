@@ -20,9 +20,14 @@ import { ClusterLayoutStatsView } from "@/components/cluster-layout-stats-view"
 import {
   computePartitionUsage,
   executeVerifiedLayoutApply,
+  executeVerifiedLayoutPreview,
+  executeVerifiedLayoutRevert,
+  formatStagedLayoutSummary,
   hasStagedLayoutChanges,
   isPreviewLayoutError,
   serializeStagedLayoutSnapshot,
+  summarizeStagedLayoutDiff,
+  type StagedLayoutDiffSummary,
 } from "@/lib/garage-v24"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle, CardDescription, CardFooter } from "@/components/ui/card"
@@ -67,18 +72,20 @@ export default function ClusterPage() {
   const [editCapacity, setEditCapacity] = useState("")
   const [editTags, setEditTags] = useState("")
   const [statsNodeId, setStatsNodeId] = useState<string | null>(null)
+  type LayoutOp = "preview" | "verifying-apply" | "applying" | "reverting" | "updating" | null
   const [previewState, setPreviewState] = useState<{
     response: PreviewClusterLayoutResponse
     baselineVersion: number
     stagedSnapshot: string
+    stagedDiff: StagedLayoutDiffSummary
   } | null>(null)
-  const [appliedResult, setAppliedResult] = useState<ApplyClusterLayoutResponse | null>(null)
-  const [isPreviewing, setIsPreviewing] = useState(false)
-  const [isVerifyingApply, setIsVerifyingApply] = useState(false)
-  const [isApplyingWrite, setIsApplyingWrite] = useState(false)
-  const previewInFlightRef = useRef(false)
+  const [appliedState, setAppliedState] = useState<{
+    response: ApplyClusterLayoutResponse
+    stagedDiff: StagedLayoutDiffSummary
+  } | null>(null)
+  const [activeLayoutOp, setActiveLayoutOp] = useState<LayoutOp>(null)
+  const layoutOpInFlightRef = useRef<LayoutOp>(null)
   const applyVerifyAbortRef = useRef<AbortController | null>(null)
-  const applyingRef = useRef(false)
 
   useEffect(() => {
     return () => {
@@ -86,11 +93,20 @@ export default function ClusterPage() {
     }
   }, [])
 
-  const isPreviewBusy = isPreviewing || previewLayout.isPending
-  const isApplyBusy = isVerifyingApply || isApplyingWrite || applyLayout.isPending
-  const isApplyWriteInFlight = isApplyingWrite || applyLayout.isPending
+  const isPreviewBusy = activeLayoutOp === "preview" || previewLayout.isPending
+  const isVerifyingApply = activeLayoutOp === "verifying-apply"
+  const isApplyWriteInFlight = activeLayoutOp === "applying" || applyLayout.isPending
+  const isRevertBusy = activeLayoutOp === "reverting" || revertLayout.isPending
+  const isUpdatingRole = activeLayoutOp === "updating" || updateNodeRole.isPending
+  const isLayoutBusy =
+    activeLayoutOp !== null ||
+    previewLayout.isPending ||
+    applyLayout.isPending ||
+    revertLayout.isPending ||
+    updateNodeRole.isPending
   const hasStaged = hasStagedLayoutChanges(layout)
   const previewResult = previewState?.response ?? null
+  const appliedResult = appliedState?.response ?? null
 
   const handleConnectNode = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -105,35 +121,42 @@ export default function ClusterPage() {
   }
 
   const handlePreviewLayout = async () => {
-    if (!hasStaged || !layout || previewInFlightRef.current || isPreviewBusy || isApplyBusy) return
-    previewInFlightRef.current = true
-    setIsPreviewing(true)
+    if (!hasStaged || !layout || layoutOpInFlightRef.current || isLayoutBusy) return
+    layoutOpInFlightRef.current = "preview"
+    setActiveLayoutOp("preview")
     try {
-      const freshLayout = await garageFetch<ClusterLayout>("/v2/GetClusterLayout")
-      queryClient.setQueryData(["layout"], freshLayout)
-      if (!hasStagedLayoutChanges(freshLayout)) {
+      const outcome = await executeVerifiedLayoutPreview({
+        fetchLatestLayout: () => garageFetch<ClusterLayout>("/v2/GetClusterLayout"),
+        previewClusterLayout: () => previewLayout.mutateAsync(),
+      })
+      queryClient.setQueryData(["layout"], outcome.latestLayout)
+      if (outcome.status === "empty") {
         toast.info("No staged layout changes to preview")
         return
       }
-      const baselineVersion = freshLayout.version
-      const stagedSnapshot = serializeStagedLayoutSnapshot(freshLayout)
-      const res = await previewLayout.mutateAsync()
-      if (!isPreviewLayoutError(res) && res.newLayout.version !== baselineVersion + 1) {
+      if (outcome.status === "stale") {
         await queryClient.invalidateQueries({ queryKey: ["layout"] })
-        toast.error("Cluster layout changed while generating preview. Please preview again.")
+        toast.error(outcome.reason)
         return
       }
-      setPreviewState({ response: res, baselineVersion, stagedSnapshot })
+      setPreviewState({
+        response: outcome.response,
+        baselineVersion: outcome.baselineVersion,
+        stagedSnapshot: outcome.stagedSnapshot,
+        stagedDiff: outcome.stagedDiff,
+      })
     } catch (error: any) {
       toast.error(error.message || "Failed to preview layout changes")
     } finally {
-      previewInFlightRef.current = false
-      setIsPreviewing(false)
+      if (layoutOpInFlightRef.current === "preview") {
+        layoutOpInFlightRef.current = null
+      }
+      setActiveLayoutOp((prev) => (prev === "preview" ? null : prev))
     }
   }
 
   const handleClosePreviewDialog = () => {
-    if (applyingRef.current || isApplyWriteInFlight) return
+    if (layoutOpInFlightRef.current === "applying" || isApplyWriteInFlight) return
     if (applyVerifyAbortRef.current) {
       applyVerifyAbortRef.current.abort()
       applyVerifyAbortRef.current = null
@@ -142,39 +165,63 @@ export default function ClusterPage() {
   }
 
   const handleRevertLayout = async () => {
-    if (!hasStaged) return
+    if (!hasStaged || !layout || layoutOpInFlightRef.current || isLayoutBusy) return
+    const expectedCurrentVersion = layout.version
+    const expectedStagedSnapshot = serializeStagedLayoutSnapshot(layout)
     if (!confirm("Revert all staged cluster layout changes?")) return
+    if (layoutOpInFlightRef.current) return
+
+    layoutOpInFlightRef.current = "reverting"
+    setActiveLayoutOp("reverting")
     try {
-      await revertLayout.mutateAsync()
+      const outcome = await executeVerifiedLayoutRevert({
+        expectedCurrentVersion,
+        expectedStagedSnapshot,
+        fetchLatestLayout: () => garageFetch<ClusterLayout>("/v2/GetClusterLayout"),
+        revertClusterLayout: () => revertLayout.mutateAsync(),
+      })
+      if (outcome.status === "stale") {
+        queryClient.setQueryData(["layout"], outcome.latestLayout)
+        await queryClient.invalidateQueries({ queryKey: ["layout"] })
+        setPreviewState(null)
+        toast.error(outcome.reason)
+        return
+      }
       setPreviewState(null)
       toast.success("Staged layout changes reverted")
     } catch (error: any) {
       toast.error(error.message || "Failed to revert layout changes")
+    } finally {
+      if (layoutOpInFlightRef.current === "reverting") {
+        layoutOpInFlightRef.current = null
+      }
+      setActiveLayoutOp((prev) => (prev === "reverting" ? null : prev))
     }
   }
 
   const handleApplyLayout = async (fromPreview?: {
     baselineVersion: number
     stagedSnapshot: string
+    stagedDiff: StagedLayoutDiffSummary
   }) => {
-    if (!layout || isApplyBusy || applyVerifyAbortRef.current || applyingRef.current) return
+    if (!layout || layoutOpInFlightRef.current || isLayoutBusy) return
     const baselineVersion = fromPreview?.baselineVersion ?? layout.version
     const stagedSnapshot = fromPreview?.stagedSnapshot ?? serializeStagedLayoutSnapshot(layout)
+    const stagedDiff = fromPreview?.stagedDiff ?? summarizeStagedLayoutDiff(layout)
 
     // Warn before blind direct Apply if staged changes remove any storage node
-    if (!fromPreview) {
-      const removals = (layout.stagedRoleChanges || []).filter((c) => c.remove).length
-      if (removals > 0) {
-        const proceed = confirm(
-          `Staged layout removes ${removals} node(s) from the cluster. We recommend using "Preview Changes" first. Apply layout v${baselineVersion + 1} now?`
-        )
-        if (!proceed) return
-      }
+    if (!fromPreview && stagedDiff.removedCount > 0) {
+      const proceed = confirm(
+        `Staged layout removes ${stagedDiff.removedCount} node(s) from the cluster. We recommend using "Preview Changes" first. Apply layout v${baselineVersion + 1} now?`
+      )
+      if (!proceed) return
+      if (layoutOpInFlightRef.current) return
     }
 
     const controller = new AbortController()
     applyVerifyAbortRef.current = controller
-    setIsVerifyingApply(true)
+    layoutOpInFlightRef.current = "verifying-apply"
+    setActiveLayoutOp("verifying-apply")
 
     try {
       const outcome = await executeVerifiedLayoutApply({
@@ -184,9 +231,8 @@ export default function ClusterPage() {
         fetchLatestLayout: (signal) =>
           garageFetch<ClusterLayout>("/v2/GetClusterLayout", { signal }),
         applyClusterLayout: async (targetVersion) => {
-          applyingRef.current = true
-          setIsApplyingWrite(true)
-          setIsVerifyingApply(false)
+          layoutOpInFlightRef.current = "applying"
+          setActiveLayoutOp("applying")
           return applyLayout.mutateAsync(targetVersion)
         },
       })
@@ -205,8 +251,10 @@ export default function ClusterPage() {
       }
 
       setPreviewState(null)
-      setAppliedResult(outcome.result)
-      toast.success(`Layout v${outcome.result.layout?.version ?? baselineVersion + 1} applied`)
+      setAppliedState({ response: outcome.result, stagedDiff })
+      toast.success(
+        `Layout v${outcome.result.layout?.version ?? baselineVersion + 1} applied (data synchronization may still be in progress)`
+      )
     } catch (error: any) {
       if (controller.signal.aborted) return
       toast.error(error.message || "Failed to apply layout")
@@ -214,13 +262,20 @@ export default function ClusterPage() {
       if (applyVerifyAbortRef.current === controller) {
         applyVerifyAbortRef.current = null
       }
-      applyingRef.current = false
-      setIsApplyingWrite(false)
-      setIsVerifyingApply(false)
+      if (
+        layoutOpInFlightRef.current === "verifying-apply" ||
+        layoutOpInFlightRef.current === "applying"
+      ) {
+        layoutOpInFlightRef.current = null
+      }
+      setActiveLayoutOp((prev) =>
+        prev === "verifying-apply" || prev === "applying" ? null : prev
+      )
     }
   }
 
   const openEditDialog = (role: any) => {
+    if (layoutOpInFlightRef.current || isLayoutBusy) return
     setEditingNode(role)
     setEditZone(role.zone || "")
     setEditCapacity(role.capacity ? (role.capacity / (1024 * 1024 * 1024)).toString() : "")
@@ -228,7 +283,9 @@ export default function ClusterPage() {
   }
 
   const handleUpdateNode = async () => {
-    if (!editingNode) return
+    if (!editingNode || layoutOpInFlightRef.current || isLayoutBusy) return
+    layoutOpInFlightRef.current = "updating"
+    setActiveLayoutOp("updating")
     try {
       const capacityBytes = editCapacity ? parseFloat(editCapacity) * 1024 * 1024 * 1024 : null
       const tagsList = editTags.split(",").map(t => t.trim()).filter(Boolean)
@@ -239,23 +296,39 @@ export default function ClusterPage() {
         capacity: capacityBytes,
         tags: tagsList
       })
+      setPreviewState(null)
       setEditingNode(null)
-      toast.success("Changes staged. Please click 'Apply' to make them effective.")
+      toast.success("Changes staged. Use 'Preview Changes' to review before applying.")
     } catch (error: any) {
       toast.error(error.message || "Failed to update node role")
+    } finally {
+      if (layoutOpInFlightRef.current === "updating") {
+        layoutOpInFlightRef.current = null
+      }
+      setActiveLayoutOp((prev) => (prev === "updating" ? null : prev))
     }
   }
 
   const handleDeleteNode = async (role: any) => {
+    if (layoutOpInFlightRef.current || isLayoutBusy) return
     if (!confirm(`Are you sure you want to remove node ${role.id} from the layout? This change will be staged.`)) return
+    if (layoutOpInFlightRef.current) return
+    layoutOpInFlightRef.current = "updating"
+    setActiveLayoutOp("updating")
     try {
       await updateNodeRole.mutateAsync({
         id: role.id,
         remove: true
       })
-      toast.success("Removal staged. Please click 'Apply' to make it effective.")
+      setPreviewState(null)
+      toast.success("Removal staged. Use 'Preview Changes' to review before applying.")
     } catch (error: any) {
       toast.error(error.message || "Failed to remove node")
+    } finally {
+      if (layoutOpInFlightRef.current === "updating") {
+        layoutOpInFlightRef.current = null
+      }
+      setActiveLayoutOp((prev) => (prev === "updating" ? null : prev))
     }
   }
 
@@ -308,6 +381,10 @@ export default function ClusterPage() {
       return a.id.localeCompare(b.id)
   })
 
+  const nodeHostnames: Record<string, string> = Object.fromEntries(
+    mergedNodes.map((n) => [n.id, n.hostname])
+  )
+
   const garageVersion = status?.nodes?.[0]?.garageVersion || "-"
   const dbEngine = status?.nodes?.[0]?.dbEngine || "-"
   
@@ -340,9 +417,7 @@ export default function ClusterPage() {
           <CardContent>
             <div className="text-2xl font-bold">{layout?.version}</div>
             <p className="text-xs text-muted-foreground">
-              {hasStaged
-                ? `${layout?.stagedRoleChanges?.length || 0} role change(s) staged`
-                : "No staged changes"}
+              {formatStagedLayoutSummary(layout)}
             </p>
           </CardContent>
         </Card>
@@ -419,9 +494,9 @@ export default function ClusterPage() {
           <CardTitle>Cluster Nodes</CardTitle>
           <div className="flex items-center gap-2">
             <Button
-              variant="outline"
+              variant="default"
               onClick={handlePreviewLayout}
-              disabled={!hasStaged || isPreviewBusy || isApplyBusy}
+              disabled={!hasStaged || isLayoutBusy}
             >
               <Eye className="w-4 h-4 mr-2" />
               {isPreviewBusy ? "Previewing..." : "Preview Changes"}
@@ -430,14 +505,16 @@ export default function ClusterPage() {
               <Button
                 variant="outline"
                 onClick={handleRevertLayout}
-                disabled={revertLayout.isPending || isApplyBusy}
+                disabled={isLayoutBusy}
               >
-                <RotateCcw className="w-4 h-4 mr-2" /> Revert
+                <RotateCcw className="w-4 h-4 mr-2" />
+                {isRevertBusy ? "Reverting..." : "Revert"}
               </Button>
             )}
             <Button
+              variant="outline"
               onClick={() => handleApplyLayout()}
-              disabled={!hasStaged || isApplyBusy}
+              disabled={!hasStaged || isLayoutBusy}
             >
               <Save className="w-4 h-4 mr-2" />
               {isVerifyingApply
@@ -564,11 +641,22 @@ export default function ClusterPage() {
                                 <BarChart3 className="h-4 w-4" />
                             </Button>
                         )}
-                        <Button variant="ghost" size="icon" onClick={() => openEditDialog(node)}>
+                        <Button
+                            variant="ghost"
+                            size="icon"
+                            disabled={isLayoutBusy}
+                            onClick={() => openEditDialog(node)}
+                        >
                             <Edit2 className="h-4 w-4" />
                         </Button>
                         {node.hasRole && (
-                            <Button variant="ghost" size="icon" onClick={() => handleDeleteNode(node)} className="text-destructive hover:text-destructive">
+                            <Button
+                                variant="ghost"
+                                size="icon"
+                                disabled={isLayoutBusy}
+                                onClick={() => handleDeleteNode(node)}
+                                className="text-destructive hover:text-destructive"
+                            >
                                 <Trash2 className="h-4 w-4" />
                             </Button>
                         )}
@@ -581,36 +669,51 @@ export default function ClusterPage() {
         </CardContent>
       </Card>
 
-      <Dialog open={!!editingNode} onOpenChange={(open) => !open && setEditingNode(null)}>
-        <DialogContent className="sm:max-w-[600px]">
+      <Dialog
+        open={!!editingNode}
+        onOpenChange={(open) => {
+          if (!open && !isUpdatingRole) setEditingNode(null)
+        }}
+      >
+        <DialogContent
+          className="sm:max-w-[600px]"
+          onEscapeKeyDown={(e) => {
+            if (isUpdatingRole) e.preventDefault()
+          }}
+          onPointerDownOutside={(e) => {
+            if (isUpdatingRole) e.preventDefault()
+          }}
+        >
             <DialogHeader>
                 <DialogTitle>Edit Node Role</DialogTitle>
                 <DialogDescription className="break-all">
                     Configure zone, capacity and tags for node {editingNode?.id}.
                     <br />
-                    <strong>Note:</strong> Changes will be staged. You must click 'Apply Changes' in the Layout section to make them effective.
+                    <strong>Note:</strong> Changes will be staged. Use &apos;Preview Changes&apos; to review before applying.
                 </DialogDescription>
             </DialogHeader>
             <div className="grid gap-4 py-4">
                 <div className="grid grid-cols-4 items-center gap-4">
                     <Label htmlFor="zone" className="text-right">Zone</Label>
-                    <Input id="zone" value={editZone} onChange={(e) => setEditZone(e.target.value)} className="col-span-3" />
+                    <Input id="zone" value={editZone} onChange={(e) => setEditZone(e.target.value)} className="col-span-3" disabled={isUpdatingRole} />
                 </div>
                 <div className="grid grid-cols-4 items-center gap-4">
                     <Label htmlFor="capacity" className="text-right">Capacity (GB)</Label>
-                    <Input id="capacity" type="number" value={editCapacity} onChange={(e) => setEditCapacity(e.target.value)} className="col-span-3" />
+                    <Input id="capacity" type="number" value={editCapacity} onChange={(e) => setEditCapacity(e.target.value)} className="col-span-3" disabled={isUpdatingRole} />
                 </div>
                 <div className="grid grid-cols-4 items-center gap-4">
                     <Label htmlFor="tags" className="text-right">Tags</Label>
                     <div className="col-span-3 space-y-1">
-                        <Input id="tags" value={editTags} onChange={(e) => setEditTags(e.target.value)} placeholder="ssd, fast, eu-west" />
+                        <Input id="tags" value={editTags} onChange={(e) => setEditTags(e.target.value)} placeholder="ssd, fast, eu-west" disabled={isUpdatingRole} />
                         <p className="text-[10px] text-muted-foreground">Separate multiple tags with commas</p>
                     </div>
                 </div>
             </div>
             <DialogFooter>
-                <Button variant="outline" onClick={() => setEditingNode(null)}>Cancel</Button>
-                <Button onClick={handleUpdateNode}>Save Changes</Button>
+                <Button variant="outline" disabled={isUpdatingRole} onClick={() => setEditingNode(null)}>Cancel</Button>
+                <Button disabled={isLayoutBusy} onClick={handleUpdateNode}>
+                    {isUpdatingRole ? "Staging..." : "Save Changes"}
+                </Button>
             </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -710,10 +813,10 @@ export default function ClusterPage() {
         <DialogContent
           className="sm:max-w-[780px] max-h-[85vh] overflow-y-auto"
           onEscapeKeyDown={(e) => {
-            if (applyingRef.current || isApplyWriteInFlight) e.preventDefault()
+            if (layoutOpInFlightRef.current === "applying" || isApplyWriteInFlight) e.preventDefault()
           }}
           onPointerDownOutside={(e) => {
-            if (applyingRef.current || isApplyWriteInFlight) e.preventDefault()
+            if (layoutOpInFlightRef.current === "applying" || isApplyWriteInFlight) e.preventDefault()
           }}
         >
           <DialogHeader>
@@ -723,7 +826,7 @@ export default function ClusterPage() {
                 : "Preview Layout Changes"}
             </DialogTitle>
             <DialogDescription>
-              Review partition assignments, usable capacity, and data transfers before applying the staged cluster layout.
+              Review node additions/modifications/removals, usable capacity, and planned partition transfers before applying.
             </DialogDescription>
           </DialogHeader>
           {previewResult && isPreviewLayoutError(previewResult) ? (
@@ -735,6 +838,9 @@ export default function ClusterPage() {
             <ClusterLayoutStatsView
               statistics={previewResult.statistics}
               message={previewResult.message}
+              stagedDiff={previewState?.stagedDiff}
+              nodeHostnames={nodeHostnames}
+              variant="preview"
             />
           ) : null}
           <DialogFooter>
@@ -747,11 +853,12 @@ export default function ClusterPage() {
             </Button>
             {previewState && previewResult && !isPreviewLayoutError(previewResult) && (
               <Button
-                disabled={isApplyBusy}
+                disabled={isLayoutBusy}
                 onClick={() =>
                   handleApplyLayout({
                     baselineVersion: previewState.baselineVersion,
                     stagedSnapshot: previewState.stagedSnapshot,
+                    stagedDiff: previewState.stagedDiff,
                   })
                 }
               >
@@ -767,25 +874,27 @@ export default function ClusterPage() {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={!!appliedResult} onOpenChange={(open) => !open && setAppliedResult(null)}>
+      <Dialog open={!!appliedState} onOpenChange={(open) => !open && setAppliedState(null)}>
         <DialogContent className="sm:max-w-[780px] max-h-[85vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>
               Layout v{appliedResult?.layout?.version} Applied
             </DialogTitle>
             <DialogDescription>
-              Cluster layout computation summary returned by Garage.
+              New cluster layout committed. Data synchronization and partition rebalancing may still be in progress.
             </DialogDescription>
           </DialogHeader>
           {appliedResult && (
             <ClusterLayoutStatsView
               statistics={appliedResult.statistics}
               message={appliedResult.message}
+              stagedDiff={appliedState?.stagedDiff}
+              nodeHostnames={nodeHostnames}
               variant="applied"
             />
           )}
           <DialogFooter>
-            <Button onClick={() => setAppliedResult(null)}>Done</Button>
+            <Button onClick={() => setAppliedState(null)}>Done</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
