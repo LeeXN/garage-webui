@@ -1,6 +1,6 @@
 "use client"
 
-import { useClusterHealth, useClusterStatus, useBuckets } from "@/hooks/use-garage"
+import { useClusterHealth, useClusterStatus } from "@/hooks/use-garage"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Badge } from "@/components/ui/badge"
@@ -21,9 +21,8 @@ export default function Dashboard() {
   const { mode } = useAuth()
   const router = useRouter()
   const [refreshInterval, setRefreshInterval] = useState(0)
-  const { data: health, isLoading: healthLoading } = useClusterHealth(refreshInterval)
+  const { data: health } = useClusterHealth(refreshInterval)
   const { data: status, isLoading: statusLoading } = useClusterStatus(refreshInterval)
-  const { data: buckets, isLoading: bucketsLoading } = useBuckets()
 
   useEffect(() => {
     if (mode === "S3") {
@@ -145,13 +144,25 @@ export default function Dashboard() {
             <p className="text-xs text-muted-foreground">
               of {formatBytes(totalCapacity)} (Raw)
             </p>
-            <div className="mt-2 text-xs text-muted-foreground border-t pt-2">
+            <div className="mt-2 text-xs text-muted-foreground border-t pt-2 space-y-1">
                 <div className="flex justify-between">
                     <span>Usable:</span>
-                    <span className="font-medium">{formatBytes(usableAvailable)} free</span>
+                    <span className="font-medium">
+                      {formatBytes(typeof health?.dataAvail === "number" ? health.dataAvail : usableAvailable)} free
+                    </span>
                 </div>
+                {typeof health?.metadataAvail === "number" && (
+                  <div className="flex justify-between text-[10px]">
+                    <span>Metadata avail:</span>
+                    <span>{formatBytes(health.metadataAvail)}</span>
+                  </div>
+                )}
                 <div className="flex justify-between text-[10px] opacity-70">
-                    <span>(approx. {redundancy}x replication)</span>
+                    <span>
+                      {health?.incompleteAvailInfo
+                        ? "(imprecise: node disconnected)"
+                        : `(approx. ${redundancy}x replication)`}
+                    </span>
                 </div>
             </div>
           </CardContent>
@@ -162,9 +173,12 @@ export default function Dashboard() {
             <Box className="h-4 w-4 text-muted-foreground" />
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold">{buckets?.length || 0}</div>
+            <div className="text-2xl font-bold">{health?.bucketCount ?? 0}</div>
             <p className="text-xs text-muted-foreground">
-              {health?.items || 0} objects
+              {(health?.items ?? 0).toLocaleString()} objects
+              {typeof health?.totalObjectBytes === "number"
+                ? ` · ${formatBytes(health.totalObjectBytes)}`
+                : ""}
             </p>
           </CardContent>
         </Card>

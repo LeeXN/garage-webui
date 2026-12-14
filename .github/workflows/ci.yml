@@ -2,10 +2,10 @@ name: CI & Docker Build
 
 on:
   push:
-    branches: [ "master", "main" ]
+    branches: [ "master", "main", "garage-v*" ]
     tags: [ 'v*' ]
   pull_request:
-    branches: [ "master", "main" ]
+    branches: [ "master", "main", "garage-v*" ]
 
 env:
   REGISTRY: docker.io
@@ -30,8 +30,8 @@ jobs:
       - name: Typecheck
         run: npx tsc --noEmit
 
-      - name: Lint search, S3, and browser modules
-        run: npx eslint src/lib/search-auth.ts src/lib/s3-search.ts src/lib/download-ticket.ts src/lib/search-index.ts src/lib/search-index-core.mjs src/app/api/s3 src/app/s3-proxy src/app/api/garage src/hooks/use-object-search.ts "src/app/buckets/[bucketName]/browse/page.tsx" scripts/index-worker.mjs
+      - name: Lint search, S3, browser, and v2.3 modules
+        run: npx eslint src/lib/search-auth.ts src/lib/s3-search.ts src/lib/download-ticket.ts src/lib/search-index.ts src/lib/search-index-core.mjs src/lib/garage-v23.ts src/components/admin-bucket-cors-card.tsx src/components/admin-bucket-lifecycle-card.tsx src/components/admin-bucket-website-card.tsx src/app/api/s3 src/app/s3-proxy src/app/api/garage src/hooks/use-object-search.ts "src/app/buckets/[bucketName]/browse/page.tsx" scripts/index-worker.mjs scripts/benchmark-million.mjs
 
       - name: Run unit & worker tests
         run: npm test
