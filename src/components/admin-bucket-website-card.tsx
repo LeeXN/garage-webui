@@ -147,8 +147,10 @@ export function AdminBucketWebsiteCard({
     nextRoutingRules: WebsiteRoutingRule[],
     successMsg: string
   ): Promise<boolean> => {
-    const currentIndex = bucket.websiteConfig?.indexDocument || indexDocument.trim() || "index.html"
-    const currentError = bucket.websiteConfig?.errorDocument ?? (errorDocument.trim() || null)
+    // Always preserve server-saved index/error documents so adding/deleting a routing rule
+    // never accidentally commits unsaved local form input from the documents editor.
+    const currentIndex = bucket.websiteConfig?.indexDocument || "index.html"
+    const currentError = bucket.websiteConfig?.errorDocument ?? null
     try {
       const updated = await updateBucket.mutateAsync({
         id: bucket.id,

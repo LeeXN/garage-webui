@@ -326,6 +326,22 @@ export function isGarageVersionAtLeast(
   return parsed.minor >= minMinor;
 }
 
+export function isGarageV21OrV22(version?: string | null): boolean {
+  const parsed = parseGarageVersion(version);
+  if (!parsed) return false;
+  return parsed.major === 2 && (parsed.minor === 1 || parsed.minor === 2);
+}
+
+/**
+ * Matches Garage v2.3.x – v2.x Admin API v2 line. Intentionally excludes Garage v3.0+
+ * because v3 introduces breaking Admin API changes tracked separately in Issue #5.
+ */
+export function isGarageV23Line(version?: string | null): boolean {
+  const parsed = parseGarageVersion(version);
+  if (!parsed) return false;
+  return parsed.major === 2 && parsed.minor >= 3;
+}
+
 export interface GarageAdminCapabilities {
   supportsAdminCors: boolean;
   supportsAdminLifecycle: boolean;
@@ -335,34 +351,67 @@ export interface GarageAdminCapabilities {
 }
 
 /**
- * Determines whether the connected Garage Admin API supports v2.3.0+ schema additions.
- * Checks explicit bucket response keys first (most reliable for mixed-version clusters),
- * then falls back to known Garage node versions.
+ * Determines Admin API v2.3+ capability using the responding Admin API node's version
+ * (`GetNodeInfo?node=self`) as the authoritative source. Only falls back to bucket response
+ * fields when `selfNodeVersion` is unavailable.
  */
 export function detectGarageAdminCapabilities(params: {
+  selfNodeVersion?: string | null;
   bucket?: BucketInfo | null;
-  garageVersions?: (string | null | undefined)[];
 }): GarageAdminCapabilities {
-  const knownVersions = (params.garageVersions || [])
-    .map((v) => (typeof v === "string" ? v.trim() : ""))
-    .filter((v) => parseGarageVersion(v) !== null);
+  const trimmedSelf =
+    typeof params.selfNodeVersion === "string" ? params.selfNodeVersion.trim() : "";
+  const parsedSelf = parseGarageVersion(trimmedSelf);
 
-  const allNodesV23Plus =
-    knownVersions.length > 0 && knownVersions.every((v) => isGarageVersionAtLeast(v, 2, 3));
+  if (parsedSelf) {
+    const v23 = isGarageV23Line(trimmedSelf);
+    return {
+      supportsAdminCors: v23,
+      supportsAdminLifecycle: v23,
+      supportsWebsiteRoutingRules: v23,
+      supportsStructuredStats: v23,
+      knownVersion: trimmedSelf,
+    };
+  }
 
+  // Fallback only when self node version could not be retrieved
   const bucketHasV23Fields =
     params.bucket != null &&
     ("corsRules" in params.bucket || "lifecycleRules" in params.bucket);
 
-  const supportsV23BucketAdmin = bucketHasV23Fields || allNodesV23Plus;
-
   return {
-    supportsAdminCors: supportsV23BucketAdmin,
-    supportsAdminLifecycle: supportsV23BucketAdmin,
-    supportsWebsiteRoutingRules: supportsV23BucketAdmin,
-    supportsStructuredStats: allNodesV23Plus,
-    knownVersion: knownVersions[0] || null,
+    supportsAdminCors: bucketHasV23Fields,
+    supportsAdminLifecycle: bucketHasV23Fields,
+    supportsWebsiteRoutingRules: bucketHasV23Fields,
+    supportsStructuredStats: false,
+    knownVersion: null,
   };
+}
+
+/**
+ * Verifies that a bucket's current server-side lifecycle rules still match the baseline
+ * snapshot captured when the confirmation modal was opened, preventing stale full-array
+ * overwrites (e.g. re-enabling a deletion rule another admin just disabled).
+ */
+export function validateLifecycleSnapshotBeforeConfirm(params: {
+  expectedBucketId: string;
+  latestBucket: BucketInfo | null | undefined;
+  baselineRules: LifecycleRule[];
+}): { ok: true } | { ok: false; reason: string } {
+  if (!params.latestBucket || params.latestBucket.id !== params.expectedBucketId) {
+    return {
+      ok: false,
+      reason: "Unable to verify current bucket lifecycle configuration before applying changes.",
+    };
+  }
+  if (!lifecycleRulesEqual(params.latestBucket.lifecycleRules, params.baselineRules)) {
+    return {
+      ok: false,
+      reason:
+        "Lifecycle rules were modified by another session while this dialog was open. Latest rules have been reloaded — please review and confirm again.",
+    };
+  }
+  return { ok: true };
 }
 
 // --- Normalized Deep-Equality Verification Helpers (P1-4) ---
@@ -503,24 +552,10 @@ export interface S3CorsRuleLike {
   MaxAgeSeconds?: number;
 }
 
-function isLegacyWebUploadS3CorsRule(rule: Partial<S3CorsRuleLike>): boolean {
-  if (rule.ID === "webui-upload") return true;
-  if (rule.ID) return false;
-  const methods = (rule.AllowedMethods || []).map((m) => m.toUpperCase()).sort().join(",");
-  const expectedMethods = [...VALID_CORS_METHODS].sort().join(",");
-  const headers = (rule.AllowedHeaders || []).join(",");
-  const expose = (rule.ExposeHeaders || []).join(",");
-  return (
-    methods === expectedMethods &&
-    headers === "*" &&
-    expose === "ETag" &&
-    rule.MaxAgeSeconds === 3000
-  );
-}
-
 /**
  * Merges the WebUI upload CORS rule into existing S3 CORS rules without overwriting
- * unrelated application rules.
+ * unrelated or unnamed application rules. Only rules explicitly carrying `ID === "webui-upload"`
+ * are replaced; legacy unnamed rules are preserved untouched.
  */
 export function mergeS3WebUploadCorsRules(
   existingRules: Partial<S3CorsRuleLike>[] | null | undefined,
@@ -528,7 +563,7 @@ export function mergeS3WebUploadCorsRules(
 ): S3CorsRuleLike[] {
   const cleanedOrigins = origins.map((o) => o.trim()).filter(Boolean);
   const preserved: S3CorsRuleLike[] = (Array.isArray(existingRules) ? existingRules : [])
-    .filter((r) => !isLegacyWebUploadS3CorsRule(r))
+    .filter((r) => r.ID !== "webui-upload")
     .map((r) => ({
       ...r,
       AllowedMethods: Array.isArray(r.AllowedMethods) ? r.AllowedMethods : [],

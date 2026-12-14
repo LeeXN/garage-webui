@@ -1,6 +1,6 @@
 "use client"
 
-import { useBucketInfo, useClusterStatus, useUpdateBucket, useAddBucketAlias, useRemoveBucketAlias, useAllowBucketKey, useDenyBucketKey, useKeys } from "@/hooks/use-garage"
+import { useBucketInfo, useSelfNodeInfo, useUpdateBucket, useAddBucketAlias, useRemoveBucketAlias, useAllowBucketKey, useDenyBucketKey, useKeys } from "@/hooks/use-garage"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
@@ -133,7 +133,7 @@ function S3BucketSettings({ bucketName, s3Credentials }: { bucketName: string, s
 
 function AdminBucketSettings({ bucketIdOrAlias }: { bucketIdOrAlias: string }) {
   const { data: bucket, isLoading } = useBucketInfo(bucketIdOrAlias)
-  const { data: clusterStatus } = useClusterStatus()
+  const { data: selfNode } = useSelfNodeInfo()
   const updateBucket = useUpdateBucket()
   const addAlias = useAddBucketAlias()
   const removeAlias = useRemoveBucketAlias()
@@ -172,8 +172,8 @@ function AdminBucketSettings({ bucketIdOrAlias }: { bucketIdOrAlias: string }) {
   if (!bucket) return <div>Bucket not found</div>
 
   const capabilities = detectGarageAdminCapabilities({
+    selfNodeVersion: selfNode?.garageVersion,
     bucket,
-    garageVersions: clusterStatus?.nodes.map((n) => n.garageVersion),
   })
 
   const handleUpdateQuotas = async (e: React.FormEvent) => {

@@ -1,8 +1,10 @@
 "use client"
 
 import { useState } from "react"
+import { useQueryClient } from "@tanstack/react-query"
 import { toast } from "sonner"
 import { AlertTriangle, Clock, Plus, Trash2 } from "lucide-react"
+import { garageFetch } from "@/lib/api-client"
 import { useUpdateBucket, type BucketInfo, type LifecycleRule } from "@/hooks/use-garage"
 import {
   describeLifecycleFilter,
@@ -10,6 +12,7 @@ import {
   isEnabledExpirationLifecycleRule,
   lifecycleRulesEqual,
   normalizeLifecycleRuleInput,
+  validateLifecycleSnapshotBeforeConfirm,
 } from "@/lib/garage-v23"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -33,6 +36,8 @@ interface AdminBucketLifecycleCardProps {
 }
 
 interface PendingExpirationConfirm {
+  bucketId: string
+  baselineRules: LifecycleRule[]
   rule: LifecycleRule
   nextRules: LifecycleRule[]
   successMessage: string
@@ -43,8 +48,10 @@ export function AdminBucketLifecycleCard({
   bucket,
   supported = true,
 }: AdminBucketLifecycleCardProps) {
+  const queryClient = useQueryClient()
   const updateBucket = useUpdateBucket()
   const [isAddOpen, setIsAddOpen] = useState(false)
+  const [isVerifyingConfirm, setIsVerifyingConfirm] = useState(false)
 
   // Add Rule dialog state — default to DISABLED to prevent accidental whole-bucket deletion
   const [ruleId, setRuleId] = useState("")
@@ -107,6 +114,8 @@ export function AdminBucketLifecycleCard({
     if (nextEnabled && isEnabledExpirationLifecycleRule(updatedRule)) {
       setConfirmChecked(false)
       setPendingConfirm({
+        bucketId: bucket.id,
+        baselineRules: rules,
         rule: updatedRule,
         nextRules,
         successMessage: "Lifecycle rule enabled",
@@ -140,6 +149,8 @@ export function AdminBucketLifecycleCard({
       if (isEnabledExpirationLifecycleRule(rule)) {
         setConfirmChecked(false)
         setPendingConfirm({
+          bucketId: bucket.id,
+          baselineRules: rules,
           rule,
           nextRules,
           successMessage: "Lifecycle rule added and enabled",
@@ -160,7 +171,45 @@ export function AdminBucketLifecycleCard({
 
   const handleConfirmDangerousEnable = async () => {
     if (!pendingConfirm || !confirmChecked) return
-    const { nextRules, successMessage, closeAddDialogOnSuccess } = pendingConfirm
+    const { bucketId, baselineRules, nextRules, successMessage, closeAddDialogOnSuccess } =
+      pendingConfirm
+
+    setIsVerifyingConfirm(true)
+    try {
+      // Re-fetch latest server-side bucket configuration right before applying full-array
+      // lifecycle update so an open dialog cannot re-enable a rule disabled by another admin.
+      const latestBucket = await garageFetch<BucketInfo>(
+        `/v2/GetBucketInfo?id=${encodeURIComponent(bucketId)}`
+      )
+      const check = validateLifecycleSnapshotBeforeConfirm({
+        expectedBucketId: bucketId,
+        latestBucket,
+        baselineRules,
+      })
+      if (!check.ok) {
+        if (latestBucket && latestBucket.id === bucketId) {
+          queryClient.setQueriesData<BucketInfo>(
+            { queryKey: ["bucket"] },
+            (prev) => (prev && prev.id === latestBucket.id ? latestBucket : prev)
+          )
+        }
+        await queryClient.invalidateQueries({ queryKey: ["bucket"] })
+        setPendingConfirm(null)
+        setConfirmChecked(false)
+        toast.error(check.reason)
+        return
+      }
+    } catch (error: unknown) {
+      const msg =
+        error instanceof Error
+          ? error.message
+          : "Failed to verify current lifecycle rules before saving"
+      toast.error(msg)
+      return
+    } finally {
+      setIsVerifyingConfirm(false)
+    }
+
     const ok = await saveRules(nextRules, successMessage)
     if (!ok) return
     setPendingConfirm(null)
@@ -451,10 +500,14 @@ export function AdminBucketLifecycleCard({
               </Button>
               <Button
                 variant="destructive"
-                disabled={!confirmChecked || updateBucket.isPending}
+                disabled={!confirmChecked || updateBucket.isPending || isVerifyingConfirm}
                 onClick={handleConfirmDangerousEnable}
               >
-                {updateBucket.isPending ? "Enabling..." : "Enable Lifecycle Rule"}
+                {isVerifyingConfirm
+                  ? "Verifying latest rules..."
+                  : updateBucket.isPending
+                    ? "Enabling..."
+                    : "Enable Lifecycle Rule"}
               </Button>
             </DialogFooter>
           </DialogContent>

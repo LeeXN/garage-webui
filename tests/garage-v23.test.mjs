@@ -7,6 +7,8 @@ import {
   detectGarageAdminCapabilities,
   isAllObjectsLifecycleFilter,
   isEnabledExpirationLifecycleRule,
+  isGarageV21OrV22,
+  isGarageV23Line,
   isGarageVersionAtLeast,
   lifecycleRulesEqual,
   mergeS3WebUploadCorsRules,
@@ -14,6 +16,7 @@ import {
   normalizeLifecycleRuleInput,
   normalizeWebsiteRoutingRuleInput,
   parseGarageVersion,
+  validateLifecycleSnapshotBeforeConfirm,
   websiteRoutingRulesEqual,
 } from "../src/lib/garage-v23.ts";
 
@@ -179,7 +182,65 @@ test("P1-1: Lifecycle expiration risk & whole-bucket scope detection", () => {
   assert.equal(isAllObjectsLifecycleFilter(enabledScopedExp.Filter), false);
 });
 
-test("P1-2: mergeS3WebUploadCorsRules preserves existing custom rules and replaces only WebUI upload rule", () => {
+test("P1-1b: validateLifecycleSnapshotBeforeConfirm blocks stale confirmation from re-enabling a rule disabled by another admin", () => {
+  const bucketId = "a".repeat(64);
+  const ruleAEnabled = normalizeLifecycleRuleInput({ id: "rule-a", enabled: true, prefix: "a/", expirationDays: 1 });
+  const ruleADisabled = { ...ruleAEnabled, Status: "Disabled" };
+  const ruleBDisabled = normalizeLifecycleRuleInput({ id: "rule-b", enabled: false, prefix: "b/", expirationDays: 30 });
+
+  const baseline = [ruleAEnabled, ruleBDisabled];
+
+  // Unchanged server state -> allowed
+  const okRes = validateLifecycleSnapshotBeforeConfirm({
+    expectedBucketId: bucketId,
+    latestBucket: {
+      id: bucketId,
+      globalAliases: ["backups"],
+      localAliases: [],
+      websiteAccess: false,
+      quotas: { maxSize: null, maxObjects: null },
+      keys: [],
+      lifecycleRules: baseline,
+    },
+    baselineRules: baseline,
+  });
+  assert.equal(okRes.ok, true);
+
+  // Admin B disabled rule-a while Admin A had the confirm dialog open -> MUST reject!
+  const staleRes = validateLifecycleSnapshotBeforeConfirm({
+    expectedBucketId: bucketId,
+    latestBucket: {
+      id: bucketId,
+      globalAliases: ["backups"],
+      localAliases: [],
+      websiteAccess: false,
+      quotas: { maxSize: null, maxObjects: null },
+      keys: [],
+      lifecycleRules: [ruleADisabled, ruleBDisabled],
+    },
+    baselineRules: baseline,
+  });
+  assert.equal(staleRes.ok, false);
+  assert.match(staleRes.reason, /modified by another session/i);
+
+  // Bucket ID mismatch -> MUST reject!
+  const mismatchRes = validateLifecycleSnapshotBeforeConfirm({
+    expectedBucketId: bucketId,
+    latestBucket: {
+      id: "b".repeat(64),
+      globalAliases: ["backups"],
+      localAliases: [],
+      websiteAccess: false,
+      quotas: { maxSize: null, maxObjects: null },
+      keys: [],
+      lifecycleRules: baseline,
+    },
+    baselineRules: baseline,
+  });
+  assert.equal(mismatchRes.ok, false);
+});
+
+test("P1-2: mergeS3WebUploadCorsRules replaces ONLY ID=webui-upload and NEVER deletes unnamed third-party rules", () => {
   const existing = [
     {
       ID: "app-rule",
@@ -188,30 +249,35 @@ test("P1-2: mergeS3WebUploadCorsRules preserves existing custom rules and replac
       AllowedHeaders: ["Authorization"],
     },
     {
-      // Legacy un-ID'd WebUI upload rule from earlier version
-      AllowedOrigins: ["*"],
+      // Unnamed third-party rule with identical methods/headers/expose/maxAge=3000 MUST be preserved!
+      AllowedOrigins: ["https://backup.example.com"],
       AllowedMethods: ["GET", "PUT", "POST", "DELETE", "HEAD"],
       AllowedHeaders: ["*"],
       ExposeHeaders: ["ETag"],
       MaxAgeSeconds: 3000,
     },
     {
-      ID: "backup-rule",
-      AllowedOrigins: ["https://backup.example.com"],
-      AllowedMethods: ["GET", "PUT"],
+      ID: "webui-upload",
+      AllowedOrigins: ["https://old-webui.example.com"],
+      AllowedMethods: ["GET", "PUT", "POST", "DELETE", "HEAD"],
+      AllowedHeaders: ["*"],
+      ExposeHeaders: ["ETag"],
+      MaxAgeSeconds: 3000,
     },
   ];
 
   const merged = mergeS3WebUploadCorsRules(existing, ["https://webui.example.com"]);
   assert.equal(merged.length, 3);
   assert.equal(merged[0].ID, "app-rule");
-  assert.equal(merged[1].ID, "backup-rule");
+  assert.equal(merged[1].ID, undefined);
+  assert.deepEqual(merged[1].AllowedOrigins, ["https://backup.example.com"]);
   assert.equal(merged[2].ID, "webui-upload");
   assert.deepEqual(merged[2].AllowedOrigins, ["https://webui.example.com"]);
 
-  // Updating again replaces webui-upload in place without duplicating
+  // Updating again replaces webui-upload in place without duplicating or touching unnamed rules
   const merged2 = mergeS3WebUploadCorsRules(merged, ["*"]);
   assert.equal(merged2.length, 3);
+  assert.deepEqual(merged2[1].AllowedOrigins, ["https://backup.example.com"]);
   assert.deepEqual(merged2[2].AllowedOrigins, ["*"]);
 });
 
@@ -251,47 +317,54 @@ test("P1-4: Normalized deep-equality checks catch silent no-op disables, deletes
   assert.equal(websiteRoutingRulesEqual([rr1], [rr1]), true);
 });
 
-test("P2: Version parsing and Garage Admin API capability detection (v2.1, v2.2, v2.3+, mixed)", () => {
+test("P2: Self-node version capability detection (v2.1, v2.2, v2.3-v2.6, v3.0-beta1, unknown)", () => {
   assert.deepEqual(parseGarageVersion("v2.3.0"), { major: 2, minor: 3, patch: 0 });
   assert.deepEqual(parseGarageVersion("v3.0.0-beta1"), { major: 3, minor: 0, patch: 0 });
   assert.equal(parseGarageVersion("unknown"), null);
 
   assert.equal(isGarageVersionAtLeast("v2.1.0", 2, 3), false);
-  assert.equal(isGarageVersionAtLeast("v2.2.0", 2, 3), false);
   assert.equal(isGarageVersionAtLeast("v2.3.0", 2, 3), true);
-  assert.equal(isGarageVersionAtLeast("v2.4.1", 2, 3), true);
-  assert.equal(isGarageVersionAtLeast("v3.0.0-beta1", 2, 3), true);
 
-  const v21Caps = detectGarageAdminCapabilities({
-    bucket: { id: "a".repeat(64), globalAliases: ["b"], localAliases: [], websiteAccess: false, quotas: { maxSize: null, maxObjects: null }, keys: [] },
-    garageVersions: ["v2.1.0"],
-  });
+  assert.equal(isGarageV21OrV22("v2.1.0"), true);
+  assert.equal(isGarageV21OrV22("v2.2.0"), true);
+  assert.equal(isGarageV21OrV22("v2.3.0"), false);
+  assert.equal(isGarageV21OrV22(null), false);
+
+  assert.equal(isGarageV23Line("v2.2.0"), false);
+  assert.equal(isGarageV23Line("v2.3.0"), true);
+  assert.equal(isGarageV23Line("v2.6.0"), true);
+  // Garage v3.0+ introduces breaking Admin API changes and must NOT be assumed v2.3-compatible
+  assert.equal(isGarageV23Line("v3.0.0-beta1"), false);
+
+  const emptyBucket = {
+    id: "a".repeat(64),
+    globalAliases: ["b"],
+    localAliases: [],
+    websiteAccess: false,
+    quotas: { maxSize: null, maxObjects: null },
+    keys: [],
+  };
+
+  const v21Caps = detectGarageAdminCapabilities({ selfNodeVersion: "v2.1.0", bucket: emptyBucket });
   assert.equal(v21Caps.supportsAdminCors, false);
   assert.equal(v21Caps.supportsAdminLifecycle, false);
   assert.equal(v21Caps.supportsWebsiteRoutingRules, false);
   assert.equal(v21Caps.supportsStructuredStats, false);
 
-  const v23Caps = detectGarageAdminCapabilities({
-    bucket: { id: "a".repeat(64), globalAliases: ["b"], localAliases: [], websiteAccess: false, quotas: { maxSize: null, maxObjects: null }, keys: [], corsRules: [] },
-    garageVersions: ["v2.3.0"],
-  });
+  // Even on an empty bucket where Garage may omit null corsRules/lifecycleRules, node=self v2.3.0 enables v2.3 UI!
+  const v23Caps = detectGarageAdminCapabilities({ selfNodeVersion: "v2.3.0", bucket: emptyBucket });
   assert.equal(v23Caps.supportsAdminCors, true);
   assert.equal(v23Caps.supportsAdminLifecycle, true);
   assert.equal(v23Caps.supportsWebsiteRoutingRules, true);
   assert.equal(v23Caps.supportsStructuredStats, true);
 
-  // Mixed cluster where Admin API responded with v2.3 bucket fields
-  const mixedV23Admin = detectGarageAdminCapabilities({
-    bucket: { id: "a".repeat(64), globalAliases: ["b"], localAliases: [], websiteAccess: false, quotas: { maxSize: null, maxObjects: null }, keys: [], lifecycleRules: null },
-    garageVersions: ["v2.3.0", "v2.1.0"],
-  });
-  assert.equal(mixedV23Admin.supportsAdminCors, true);
-  assert.equal(mixedV23Admin.supportsStructuredStats, false);
+  // Garage v3.0-beta1 is NOT assumed v2.3-compatible
+  const v3Caps = detectGarageAdminCapabilities({ selfNodeVersion: "v3.0.0-beta1", bucket: emptyBucket });
+  assert.equal(v3Caps.supportsAdminCors, false);
+  assert.equal(v3Caps.supportsStructuredStats, false);
 
-  // Mixed cluster where Admin API is v2.1 (no v2.3 bucket fields)
-  const mixedV21Admin = detectGarageAdminCapabilities({
-    bucket: { id: "a".repeat(64), globalAliases: ["b"], localAliases: [], websiteAccess: false, quotas: { maxSize: null, maxObjects: null }, keys: [] },
-    garageVersions: ["v2.3.0", "v2.1.0"],
-  });
-  assert.equal(mixedV21Admin.supportsAdminCors, false);
+  // Unknown self node version falls back to bucket fields if present, conservative false otherwise
+  const unknownEmpty = detectGarageAdminCapabilities({ selfNodeVersion: null, bucket: emptyBucket });
+  assert.equal(unknownEmpty.supportsAdminCors, false);
+  assert.equal(unknownEmpty.supportsStructuredStats, false);
 });

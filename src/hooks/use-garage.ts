@@ -2,7 +2,7 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { garageFetch, garageFetchText } from "@/lib/api-client";
 import { useState, useEffect } from "react";
 import { useAuth } from "@/lib/auth-context";
-import { isGarageVersionAtLeast } from "@/lib/garage-v23";
+import { isGarageV21OrV22 } from "@/lib/garage-v23";
 
 function useGarageToken() {
   const { adminToken } = useAuth();
@@ -176,6 +176,30 @@ export function useClusterStatus(refetchInterval: number = 0) {
   });
 }
 
+export interface LocalNodeInfo {
+  nodeId: string;
+  hostname?: string | null;
+  garageVersion: string;
+  garageFeatures?: string[] | null;
+  rustVersion: string;
+  dbEngine: string;
+}
+
+export function useSelfNodeInfo() {
+  const token = useGarageToken();
+  return useQuery<LocalNodeInfo | null>({
+    queryKey: ["self-node-info"],
+    queryFn: async () => {
+      const res = await garageFetch<MultiResponse<LocalNodeInfo>>("/v2/GetNodeInfo?node=self");
+      const entries = Object.values(res?.success || {});
+      return entries[0] || null;
+    },
+    enabled: !!token,
+    staleTime: 60_000,
+    retry: false,
+  });
+}
+
 export function useClusterHealth(refetchInterval: number = 0) {
   const token = useGarageToken();
   const queryClient = useQueryClient();
@@ -198,19 +222,18 @@ export function useClusterHealth(refetchInterval: number = 0) {
       let status: "healthy" | "degraded" | "unavailable" = "unavailable";
 
       try {
-          let statsFailed = false;
-          // 1. Fetch Cluster Status, Layout, and Garage v2.3+ structured Cluster Statistics in parallel
-          const [statusRes, layoutRes, statsRes] = await Promise.all([
+          // 1. Fetch Cluster Status, Layout, responding Admin node info (`node=self`), and Cluster Statistics
+          const [statusRes, layoutRes, statsRes, selfNodeRes] = await Promise.all([
             garageFetch<any>("/v2/GetClusterStatus"),
             garageFetch<ClusterLayout>("/v2/GetClusterLayout").catch((layoutErr) => {
               console.warn("Failed to fetch layout for partition count:", layoutErr);
               return null;
             }),
             garageFetch<ClusterStatistics>("/v2/GetClusterStatistics").catch((statsErr) => {
-              statsFailed = true;
               console.warn("Failed to fetch cluster statistics:", statsErr);
               return null;
             }),
+            garageFetch<MultiResponse<LocalNodeInfo>>("/v2/GetNodeInfo?node=self").catch(() => null),
           ]);
 
           knownNodes = statusRes.nodes.length;
@@ -223,9 +246,8 @@ export function useClusterHealth(refetchInterval: number = 0) {
               partitions = layoutRes.roles.reduce((acc, role) => acc + (role.storedPartitions || 0), 0);
           }
 
-          const isV23PlusCluster = statusRes.nodes.some((n: any) =>
-            isGarageVersionAtLeast(n?.garageVersion, 2, 3)
-          );
+          const selfNodeVersion = Object.values(selfNodeRes?.success || {})[0]?.garageVersion ?? null;
+          const isConfirmedLegacyV21OrV22 = isGarageV21OrV22(selfNodeVersion);
 
           // 2. Use Garage v2.3+ structured cluster statistics when available
           const hasStructuredStats =
@@ -249,20 +271,9 @@ export function useClusterHealth(refetchInterval: number = 0) {
                 ? statsRes.incompleteAvailInfo
                 : null;
             statsSource = "v2.3";
-          } else if (statsFailed && isV23PlusCluster) {
-            // Do NOT fall back to N+1 ListBuckets + GetBucketInfo storm when a v2.3+ cluster's
-            // GetClusterStatistics fails under load; preserve last known stats and mark stale.
-            statsStale = true;
-            statsSource = previous?.statsSource || "unavailable";
-            bucketCount = previous?.bucketCount ?? null;
-            items = previous?.items ?? null;
-            totalObjectBytes = previous?.totalObjectBytes ?? null;
-            storageUsed = previous?.storageUsed ?? 0;
-            dataAvail = previous?.dataAvail ?? null;
-            metadataAvail = previous?.metadataAvail ?? null;
-            incompleteAvailInfo = true;
-          } else {
-            // Legacy Garage v2.1.x / v2.2.x without structured GetClusterStatistics fields
+          } else if (isConfirmedLegacyV21OrV22) {
+            // ONLY run the legacy ListBuckets + per-bucket GetBucketInfo loop when the responding
+            // Admin API node is explicitly confirmed to be Garage v2.1.x / v2.2.x.
             try {
               const buckets = await garageFetch<any[]>("/v2/ListBuckets");
               bucketCount = buckets.length;
@@ -294,6 +305,18 @@ export function useClusterHealth(refetchInterval: number = 0) {
               console.error("Failed to fetch buckets for stats:", bucketErr);
               statsStale = true;
             }
+          } else {
+            // Responding node is v2.3+ (with failed/incomplete stats) or version is unknown:
+            // never trigger an N+1 storm; preserve previous cached stats and mark stale.
+            statsStale = true;
+            statsSource = previous?.statsSource || "unavailable";
+            bucketCount = previous?.bucketCount ?? null;
+            items = previous?.items ?? null;
+            totalObjectBytes = previous?.totalObjectBytes ?? null;
+            storageUsed = previous?.storageUsed ?? 0;
+            dataAvail = previous?.dataAvail ?? null;
+            metadataAvail = previous?.metadataAvail ?? null;
+            incompleteAvailInfo = true;
           }
 
       } catch (e) {
